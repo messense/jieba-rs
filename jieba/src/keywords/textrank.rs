@@ -160,25 +160,40 @@ impl KeywordExtract for TextRank {
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword> {
         // A handful of tags at most, so a scan beats building a set.
         let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
+        let tagged = !allowed_pos.is_empty();
 
         // Sized for the roughly one token per four bytes that Chinese text
         // segments into, about half of them candidates.
         let tokens_guess = sentence.len() / 4;
-        let mut word2id: HashMap<&str, usize> =
+
+        // Maps each word that passes `is_keyword` to its candidate id. A word
+        // ruled out by its tag maps to `None`. Keeping it means the word is
+        // tagged only once.
+        let mut word2id: HashMap<&str, Option<usize>> =
             HashMap::with_capacity_and_hasher(tokens_guess / 2, rustc_hash::FxBuildHasher);
-        // Each candidate word with the tag of its first occurrence, by id.
+
+        // Each candidate word with its tag, by id. Without a POS filter, the
+        // tag stays `""` here.
         let mut unique_words: Vec<(&str, &str)> = Vec::with_capacity(tokens_guess / 2);
+
         // Per token, the id of its word if the token is a candidate. Tokens
         // that are not keep their position, so the window is over the
         // original token positions.
         let mut candidate_ids: Vec<Option<usize>> = Vec::with_capacity(tokens_guess);
-        jieba.tag_each(sentence, self.config.use_hmm(), |t| {
-            let id = if allowed(t.tag) && self.config.is_keyword(t.word) {
+
+        // A word has the same tag wherever it occurs, so we can cut without
+        // tagging, and tag each distinct word at most once. If the POS filter
+        // is empty, we tag only the `top_k` words that are returned.
+        jieba.cut_each(sentence, self.config.use_hmm(), |t, _, _| {
+            let id = if self.config.is_keyword(t.word) {
                 let next_id = unique_words.len();
-                Some(*word2id.entry(t.word).or_insert_with(|| {
-                    unique_words.push((t.word, t.tag));
-                    next_id
-                }))
+                *word2id.entry(t.word).or_insert_with(|| {
+                    let tag = if tagged { jieba.tag_of(t.word) } else { "" };
+                    allowed(tag).then(|| {
+                        unique_words.push((t.word, tag));
+                        next_id
+                    })
+                })
             } else {
                 None
             };
@@ -222,6 +237,7 @@ impl KeywordExtract for TextRank {
         let mut res = Vec::with_capacity(heap.len());
         while let Some(w) = heap.pop() {
             let (word, tag) = unique_words[w.word_id];
+            let tag = if tagged { tag } else { jieba.tag_of(word) };
             res.push(Keyword {
                 keyword: word.to_string(),
                 weight: w.rank.into_inner(),

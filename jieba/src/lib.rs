@@ -1194,11 +1194,10 @@ impl Jieba {
         tags
     }
 
-    /// Tag `sentence` and hand each tagged word to `emit` in order, for
-    /// callers that consume the tags as they come. `emit` runs while the
-    /// segmentation scratch is borrowed, so it must not segment.
-    #[cfg_attr(not(any(feature = "tfidf", feature = "textrank")), allow(dead_code))]
-    pub(crate) fn tag_each<'a>(&'a self, sentence: &'a str, hmm: bool, mut emit: impl FnMut(Tag<'a>)) {
+    /// Tag `sentence` and hand each tagged word to `emit` in order. `emit`
+    /// runs while the segmentation scratch is borrowed, so it must not
+    /// segment.
+    fn tag_each<'a>(&'a self, sentence: &'a str, hmm: bool, mut emit: impl FnMut(Tag<'a>)) {
         self.cut_each(sentence, hmm, |token, word_id, block| {
             let word = token.word;
             let word_id = if word_id != NO_MATCH {
@@ -1229,7 +1228,7 @@ impl Jieba {
     /// if the word is not in the dictionary. The tag depends only on the word, not on
     /// where the word occurs. So callers can cut without tagging, and tag only the words
     /// they need.
-    #[cfg_attr(not(feature = "tfidf"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tfidf", feature = "textrank")), allow(dead_code))]
     pub(crate) fn tag_of<'a>(&'a self, word: &str) -> &'a str {
         match self.trie.get(word) {
             Some(word_id) => &self.tags[self.records[word_id as usize].tag as usize],
