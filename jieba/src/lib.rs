@@ -1223,6 +1223,20 @@ impl Jieba {
         });
     }
 
+    /// Returns the POS tag of `word`.
+    ///
+    /// This is the same tag that `tag_each` gives the word, a dictionary tag or a guess
+    /// if the word is not in the dictionary. The tag depends only on the word, not on
+    /// where the word occurs. So callers can cut without tagging, and tag only the words
+    /// they need.
+    #[cfg_attr(not(feature = "tfidf"), allow(dead_code))]
+    pub(crate) fn tag_of<'a>(&'a self, word: &str) -> &'a str {
+        match self.trie.get(word) {
+            Some(word_id) => &self.tags[self.records[word_id as usize].tag as usize],
+            None => self.guess_tag(word),
+        }
+    }
+
     /// Guess the POS tag for an OOV word.
     ///
     /// For CJK words, uses the posseg HMM model (when available) to predict the tag.

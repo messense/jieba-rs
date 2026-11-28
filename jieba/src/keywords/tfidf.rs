@@ -229,14 +229,23 @@ impl KeywordExtract for TfIdf {
         // A handful of tags at most, so a scan beats building a set.
         let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
 
-        // Per word: its frequency and the tag of its first occurrence,
-        // counted as the tags come rather than from a materialised list.
+        // Count how often each keyword occurs and tag it later. A word has
+        // the same tag wherever it occurs, so we can cut without tagging,
+        // and tag each distinct word at most once. If the POS filter is
+        // empty, we tag only the `top_k` words that are returned.
         let mut term_freq: HashMap<&str, (u64, &str)> = HashMap::default();
-        jieba.tag_each(sentence, self.config.use_hmm(), |t| {
-            if allowed(t.tag) && self.config.is_keyword(t.word) {
-                term_freq.entry(t.word).or_insert((0, t.tag)).0 += 1;
+        jieba.cut_each(sentence, self.config.use_hmm(), |t, _, _| {
+            if self.config.is_keyword(t.word) {
+                term_freq.entry(t.word).or_insert((0, "")).0 += 1;
             }
         });
+        let tagged = !allowed_pos.is_empty();
+        if tagged {
+            term_freq.retain(|word, (_, tag)| {
+                *tag = jieba.tag_of(word);
+                allowed(tag)
+            });
+        }
 
         if top_k == 0 {
             return Vec::new();
@@ -262,10 +271,15 @@ impl KeywordExtract for TfIdf {
 
         let mut res = Vec::with_capacity(heap.len());
         while let Some(w) = heap.pop() {
+            let tag = if tagged {
+                term_freq.get(w.word).map_or("", |(_, tag)| tag)
+            } else {
+                jieba.tag_of(w.word)
+            };
             res.push(Keyword {
                 keyword: String::from(w.word),
                 weight: w.tfidf.into_inner(),
-                tag: String::from(term_freq.get(w.word).map_or("", |(_, tag)| tag)),
+                tag: String::from(tag),
             });
         }
 
