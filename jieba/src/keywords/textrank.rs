@@ -158,6 +158,11 @@ impl KeywordExtract for TextRank {
     /// );
     /// ```
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword> {
+        // Nothing to return, so skip cutting and tagging.
+        if top_k == 0 {
+            return Vec::new();
+        }
+
         // A handful of tags at most, so a scan beats building a set.
         let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
         let tagged = !allowed_pos.is_empty();
@@ -209,10 +214,6 @@ impl KeywordExtract for TextRank {
                 let entry = cooccurence.entry((u, v)).or_insert(0);
                 *entry += 1;
             }
-        }
-
-        if top_k == 0 {
-            return Vec::new();
         }
 
         let edges: Vec<(usize, usize, Weight)> = cooccurence.iter().map(|(&(u, v), &c)| (u, v, c as f64)).collect();
@@ -296,5 +297,22 @@ mod tests {
         assert!(!keywords.is_empty());
         assert!(keywords.iter().all(|keyword| keyword.keyword.chars().count() >= 2));
         assert!(keywords.iter().all(|keyword| keyword.keyword != "股票"));
+    }
+
+    #[test]
+    fn test_extract_keywords_top_k_zero() {
+        let jieba = Jieba::new();
+        let extractor = TextRank::default();
+        let sentence = "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。";
+        let keywords = |top_k, pos: &[&str]| {
+            let allowed_pos = pos.iter().map(|p| p.to_string()).collect();
+            extractor.extract_keywords(&jieba, sentence, top_k, allowed_pos)
+        };
+
+        assert!(!keywords(1, &[]).is_empty());
+        assert!(!keywords(1, &["n", "ns"]).is_empty());
+
+        assert!(keywords(0, &[]).is_empty());
+        assert!(keywords(0, &["n", "ns"]).is_empty());
     }
 }

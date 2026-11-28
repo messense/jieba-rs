@@ -226,6 +226,11 @@ impl KeywordExtract for TfIdf {
     /// );
     /// ```
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword> {
+        // Nothing to return, so skip cutting and tagging.
+        if top_k == 0 {
+            return Vec::new();
+        }
+
         // A handful of tags at most, so a scan beats building a set.
         let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
 
@@ -245,10 +250,6 @@ impl KeywordExtract for TfIdf {
                 *tag = jieba.tag_of(word);
                 allowed(tag)
             });
-        }
-
-        if top_k == 0 {
-            return Vec::new();
         }
 
         let total: u64 = term_freq.values().map(|(tf, _)| tf).sum();
@@ -285,5 +286,27 @@ impl KeywordExtract for TfIdf {
 
         res.reverse();
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_keywords_top_k_zero() {
+        let jieba = Jieba::new();
+        let extractor = TfIdf::default();
+        let sentence = "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。";
+        let keywords = |top_k, pos: &[&str]| {
+            let allowed_pos = pos.iter().map(|p| p.to_string()).collect();
+            extractor.extract_keywords(&jieba, sentence, top_k, allowed_pos)
+        };
+
+        assert!(!keywords(1, &[]).is_empty());
+        assert!(!keywords(1, &["n", "ns"]).is_empty());
+
+        assert!(keywords(0, &[]).is_empty());
+        assert!(keywords(0, &["n", "ns"]).is_empty());
     }
 }
