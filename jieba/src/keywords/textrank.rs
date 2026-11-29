@@ -164,8 +164,12 @@ impl KeywordExtract for TextRank {
         }
 
         // A handful of tags at most, so a scan beats building a set.
-        let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
-        let tagged = !allowed_pos.is_empty();
+        let allowed = |word: &str| {
+            allowed_pos.is_empty() || {
+                let tag = jieba.tag_of(word);
+                allowed_pos.iter().any(|p| p == tag)
+            }
+        };
 
         // Sized for the roughly one token per four bytes that Chinese text
         // segments into, about half of them candidates.
@@ -177,9 +181,8 @@ impl KeywordExtract for TextRank {
         let mut word2id: HashMap<&str, Option<usize>> =
             HashMap::with_capacity_and_hasher(tokens_guess / 2, rustc_hash::FxBuildHasher);
 
-        // Each candidate word with its tag, by id. Without a POS filter, the
-        // tag stays `""` here.
-        let mut unique_words: Vec<(&str, &str)> = Vec::with_capacity(tokens_guess / 2);
+        // Each candidate word, by id.
+        let mut unique_words: Vec<&str> = Vec::with_capacity(tokens_guess / 2);
 
         // Per token, the id of its word if the token is a candidate. Tokens
         // that are not keep their position, so the window is over the
@@ -187,15 +190,14 @@ impl KeywordExtract for TextRank {
         let mut candidate_ids: Vec<Option<usize>> = Vec::with_capacity(tokens_guess);
 
         // A word has the same tag wherever it occurs, so we can cut without
-        // tagging, and tag each distinct word at most once. If the POS filter
-        // is empty, we tag only the `top_k` words that are returned.
+        // tagging and tag each distinct word once. Without a POS filter, only
+        // the `top_k` words returned are tagged.
         jieba.cut_each(sentence, self.config.use_hmm(), |t, _, _| {
             let id = if self.config.is_keyword(t.word) {
                 let next_id = unique_words.len();
                 *word2id.entry(t.word).or_insert_with(|| {
-                    let tag = if tagged { jieba.tag_of(t.word) } else { "" };
-                    allowed(tag).then(|| {
-                        unique_words.push((t.word, tag));
+                    allowed(t.word).then(|| {
+                        unique_words.push(t.word);
                         next_id
                     })
                 })
@@ -237,12 +239,11 @@ impl KeywordExtract for TextRank {
 
         let mut res = Vec::with_capacity(heap.len());
         while let Some(w) = heap.pop() {
-            let (word, tag) = unique_words[w.word_id];
-            let tag = if tagged { tag } else { jieba.tag_of(word) };
+            let word = unique_words[w.word_id];
             res.push(Keyword {
                 keyword: word.to_string(),
                 weight: w.rank.into_inner(),
-                tag: String::from(tag),
+                tag: String::from(jieba.tag_of(word)),
             });
         }
 
@@ -314,5 +315,25 @@ mod tests {
 
         assert!(keywords(0, &[]).is_empty());
         assert!(keywords(0, &["n", "ns"]).is_empty());
+    }
+
+    #[test]
+    fn test_extract_keywords_tags_match_tag() {
+        let jieba = Jieba::new();
+        let extractor = TextRank::default();
+        let sentence =
+            "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。iPhone15 卖了 3000 台，张尧很高兴。";
+        let tags: std::collections::HashMap<&str, &str> =
+            jieba.tag(sentence, true).into_iter().map(|t| (t.word, t.tag)).collect();
+
+        for pos in [vec![], vec!["n".to_string(), "ns".to_string(), "nr".to_string()]] {
+            let keywords = extractor.extract_keywords(&jieba, sentence, 100, pos.clone());
+            assert!(!keywords.is_empty());
+            for keyword in &keywords {
+                let tag = tags[keyword.keyword.as_str()];
+                assert_eq!(keyword.tag, tag, "tag of {}", keyword.keyword);
+                assert!(pos.is_empty() || pos.iter().any(|p| p == tag));
+            }
+        }
     }
 }
