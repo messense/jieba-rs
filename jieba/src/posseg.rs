@@ -14,11 +14,6 @@ const NUM_STATES: usize = NUM_POS * NUM_TAGS;
 const PREV_POS: [[usize; 2]; NUM_POS] = [[2, 3], [0, 1], [0, 1], [2, 3]];
 
 #[inline]
-fn state_idx(pos: usize, tag: usize) -> usize {
-    pos * NUM_TAGS + tag
-}
-
-#[inline]
 fn state_pos(idx: usize) -> usize {
     idx / NUM_TAGS
 }
@@ -44,7 +39,7 @@ struct CharStates {
 const CHAR_INDEX_LEN: usize = 0x1_0000;
 
 pub(crate) struct PossegData {
-    tags: Vec<Box<str>>,
+    tags: &'static [&'static str],
     start_prob: [f64; NUM_STATES],
     /// Dense 256×256 transition matrix, transposed: `trans_prob[to][from]`
     /// is the log-prob, so the Viterbi step, which scans predecessors of one
@@ -60,8 +55,8 @@ pub(crate) struct PossegData {
     /// with emissions but no state list may take any state in the original
     /// model; a state without an emission scores `MIN_FLOAT` and so can never
     /// be chosen, so listing only the states that have an emission is exact.
-    states: Vec<u16>,
-    emits: Vec<f64>,
+    states: &'static [u16],
+    emits: &'static [f64],
     /// Row of each BMP character, an index into `rows`; 0 is the empty row,
     /// for characters the model has never seen.
     char_index: Vec<u16>,
@@ -70,168 +65,48 @@ pub(crate) struct PossegData {
     rows: Vec<CharStates>,
 }
 
-impl PossegData {
-    /// Append a character's row, given its states in any order.
-    fn add_row(&mut self, ch: char, mut states: Vec<(u16, f64)>) {
-        states.sort_unstable_by_key(|&(s, _)| s);
-        let row = self.rows.len() as u16;
-        self.rows.push(CharStates {
-            start: self.states.len() as u32,
-            bounds: pos_bounds(&states),
-        });
-        self.states.extend(states.iter().map(|&(s, _)| s));
-        self.emits.extend(states.iter().map(|&(_, em)| em));
-        if (ch as usize) < CHAR_INDEX_LEN {
-            self.char_index[ch as usize] = row;
-        } else {
-            self.extra_index.insert(ch, row);
-        }
-    }
-}
+#[cfg(feature = "default-dict")]
+jieba_macros::generate_posseg_data!();
 
-fn parse_posseg_data(data: &str) -> PossegData {
-    let mut tags: Vec<Box<str>> = Vec::new();
-    let mut start_prob = [MIN_FLOAT; NUM_STATES];
+/// The model in `posseg.txt`, from the tables generated at build time.
+#[cfg(feature = "default-dict")]
+pub(crate) fn load_posseg_data() -> PossegData {
     let mut trans_prob: Box<[[f64; NUM_STATES]; NUM_STATES]> = vec![[MIN_FLOAT; NUM_STATES]; NUM_STATES]
         .into_boxed_slice()
         .try_into()
         .unwrap();
-    let mut emit_prob: FxHashMap<char, Vec<(u16, f64)>> = FxHashMap::default();
-    let mut char_state_tab: FxHashMap<char, Vec<u16>> = FxHashMap::default();
+    for &(to, from, prob) in &POSSEG_TRANS {
+        trans_prob[to as usize][from as usize] = prob;
+    }
 
-    let mut section = "";
-
-    for line in data.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('@') {
-            section = match line {
-                "@TAGS" => "tags",
-                "@START" => "start",
-                "@TRANS" => "trans",
-                "@EMIT" => "emit",
-                "@CHAR_STATE" => "char_state",
-                _ => "",
-            };
-            continue;
-        }
-
-        match section {
-            "tags" => {
-                tags = line.split(',').map(|s| s.trim().into()).collect();
-                assert_eq!(tags.len(), NUM_TAGS, "expected {NUM_TAGS} POS tags, got {}", tags.len());
-            }
-            "start" => {
-                let mut parts = line.splitn(3, ',');
-                let pos: usize = parts.next().unwrap().parse().unwrap();
-                let tag: usize = parts.next().unwrap().parse().unwrap();
-                let prob: f64 = parts.next().unwrap().parse().unwrap();
-                start_prob[state_idx(pos, tag)] = prob;
-            }
-            "trans" => {
-                let mut segments = line.split('|');
-                let from_part = segments.next().unwrap();
-                let mut from_iter = from_part.splitn(2, ',');
-                let from_pos: usize = from_iter.next().unwrap().parse().unwrap();
-                let from_tag: usize = from_iter.next().unwrap().parse().unwrap();
-                let from = state_idx(from_pos, from_tag);
-
-                for seg in segments {
-                    let seg = seg.trim();
-                    if seg.is_empty() {
-                        continue;
-                    }
-                    let mut parts = seg.splitn(3, ',');
-                    let to_pos: usize = parts.next().unwrap().parse().unwrap();
-                    let to_tag: usize = parts.next().unwrap().parse().unwrap();
-                    let prob: f64 = parts.next().unwrap().parse().unwrap();
-                    trans_prob[state_idx(to_pos, to_tag)][from] = prob;
-                }
-            }
-            "emit" => {
-                let mut segments = line.split('|');
-                let state_part = segments.next().unwrap();
-                let mut state_iter = state_part.splitn(2, ',');
-                let pos: usize = state_iter.next().unwrap().parse().unwrap();
-                let tag: usize = state_iter.next().unwrap().parse().unwrap();
-                let si = state_idx(pos, tag) as u16;
-
-                for seg in segments {
-                    let seg = seg.trim();
-                    if seg.is_empty() {
-                        continue;
-                    }
-                    let mut parts = seg.rsplitn(2, ',');
-                    let prob: f64 = parts.next().unwrap().parse().unwrap();
-                    let ch_str = parts.next().unwrap();
-                    let ch = ch_str.chars().next().unwrap();
-                    let entries = emit_prob.entry(ch).or_default();
-                    match entries.iter_mut().find(|(s, _)| *s == si) {
-                        Some(entry) => entry.1 = prob,
-                        None => entries.push((si, prob)),
-                    }
-                }
-            }
-            "char_state" => {
-                let mut segments = line.split('|');
-                let ch_str = segments.next().unwrap();
-                let ch = ch_str.chars().next().unwrap();
-                let mut states = Vec::new();
-                for seg in segments {
-                    let seg = seg.trim();
-                    if seg.is_empty() {
-                        continue;
-                    }
-                    let mut parts = seg.splitn(2, ',');
-                    let pos: usize = parts.next().unwrap().parse().unwrap();
-                    let tag: usize = parts.next().unwrap().parse().unwrap();
-                    states.push(state_idx(pos, tag) as u16);
-                }
-                // An empty list means "no restriction", the same as no list at all.
-                if states.is_empty() {
-                    char_state_tab.remove(&ch);
-                } else {
-                    char_state_tab.insert(ch, states);
-                }
-            }
-            _ => {}
+    let mut char_index = vec![0; CHAR_INDEX_LEN];
+    let mut extra_index = FxHashMap::default();
+    let mut rows = Vec::with_capacity(POSSEG_ROW_CHARS.len() + 1);
+    rows.push(CharStates {
+        start: 0,
+        bounds: [0; NUM_POS + 1],
+    });
+    for ((&ch, &start), &bounds) in POSSEG_ROW_CHARS.iter().zip(&POSSEG_ROW_STARTS).zip(&POSSEG_ROW_BOUNDS) {
+        let row = rows.len() as u16;
+        rows.push(CharStates { start, bounds });
+        if (ch as usize) < CHAR_INDEX_LEN {
+            char_index[ch as usize] = row;
+        } else {
+            extra_index.insert(ch, row);
         }
     }
 
-    let mut data = PossegData {
-        tags,
-        start_prob,
+    PossegData {
+        tags: &POSSEG_TAGS,
+        start_prob: POSSEG_START,
         trans_prob,
-        states: Vec::new(),
-        emits: Vec::new(),
-        char_index: vec![0; CHAR_INDEX_LEN],
-        extra_index: FxHashMap::default(),
-        rows: vec![CharStates {
-            start: 0,
-            bounds: [0; NUM_POS + 1],
-        }],
-    };
-    for (ch, states) in char_state_tab {
-        let emits = emit_prob.remove(&ch).unwrap_or_default();
-        let states = states
-            .into_iter()
-            .map(|s| {
-                let prob = emits.iter().find(|(es, _)| *es == s).map_or(MIN_FLOAT, |&(_, p)| p);
-                (s, prob)
-            })
-            .collect();
-        data.add_row(ch, states);
+        states: &POSSEG_STATES,
+        emits: &POSSEG_EMITS,
+        char_index,
+        extra_index,
+        rows,
     }
-    for (ch, emits) in emit_prob {
-        data.add_row(ch, emits);
-    }
-    data
 }
-
-#[cfg(feature = "default-dict")]
-include_flate::flate!(static POSSEG_DATA: IFlate from "src/data/posseg.txt" with zstd);
 
 #[cfg(feature = "default-dict")]
 static POSSEG: OnceLock<PossegData> = OnceLock::new();
@@ -239,13 +114,6 @@ static POSSEG: OnceLock<PossegData> = OnceLock::new();
 #[cfg(feature = "default-dict")]
 pub(crate) fn posseg_data() -> &'static PossegData {
     POSSEG.get_or_init(load_posseg_data)
-}
-
-/// Inflate and parse the POS model, bypassing the cache.
-#[cfg(feature = "default-dict")]
-pub(crate) fn load_posseg_data() -> PossegData {
-    let text = POSSEG_DATA.decode_string().expect("posseg.txt is UTF-8");
-    parse_posseg_data(&text)
 }
 
 impl PossegData {
@@ -283,7 +151,7 @@ impl PossegData {
     }
 
     fn tag_str(&self, tag_idx: usize) -> &str {
-        &self.tags[tag_idx]
+        self.tags[tag_idx]
     }
 }
 
