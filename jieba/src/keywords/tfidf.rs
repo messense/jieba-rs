@@ -280,7 +280,8 @@ impl KeywordExtract for TfIdf {
     }
 }
 
-#[cfg(test)]
+// These tests need the embedded dictionary for `Jieba::new`.
+#[cfg(all(test, feature = "default-dict"))]
 mod tests {
     use super::*;
 

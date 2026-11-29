@@ -285,6 +285,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_extract_keywords_filters_invalid_candidates() {
         let jieba = Jieba::new();
         let config = KeywordExtractConfig::builder()
@@ -301,6 +302,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_extract_keywords_top_k_zero() {
         let jieba = Jieba::new();
         let extractor = TextRank::default();
@@ -318,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_extract_keywords_tags_match_tag() {
         let jieba = Jieba::new();
         let extractor = TextRank::default();
