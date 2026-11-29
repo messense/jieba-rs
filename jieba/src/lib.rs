@@ -1224,10 +1224,10 @@ impl Jieba {
 
     /// Returns the POS tag of `word`.
     ///
-    /// This is the same tag that `tag_each` gives the word, a dictionary tag or a guess
-    /// if the word is not in the dictionary. The tag depends only on the word, not on
-    /// where the word occurs. So callers can cut without tagging, and tag only the words
-    /// they need.
+    /// This is the same tag that `tag_each` gives the word: its dictionary
+    /// tag, or a guess if the word is not in the dictionary. The tag depends
+    /// only on the word, not on where it occurs, so callers can cut without
+    /// tagging and tag only the words they need.
     #[cfg_attr(not(any(feature = "tfidf", feature = "textrank")), allow(dead_code))]
     pub(crate) fn tag_of<'a>(&'a self, word: &str) -> &'a str {
         match self.trie.get(word) {

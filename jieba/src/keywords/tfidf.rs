@@ -234,28 +234,24 @@ impl KeywordExtract for TfIdf {
         // A handful of tags at most, so a scan beats building a set.
         let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
 
-        // Count how often each keyword occurs and tag it later. A word has
-        // the same tag wherever it occurs, so we can cut without tagging,
-        // and tag each distinct word at most once. If the POS filter is
-        // empty, we tag only the `top_k` words that are returned.
-        let mut term_freq: HashMap<&str, (u64, &str)> = HashMap::default();
+        // Count how often each keyword occurs, then filter by tag. A word
+        // has the same tag wherever it occurs, so we can cut without
+        // tagging and tag each distinct word once. Without a POS filter,
+        // only the `top_k` words returned are tagged.
+        let mut term_freq: HashMap<&str, u64> = HashMap::default();
         jieba.cut_each(sentence, self.config.use_hmm(), |t, _, _| {
             if self.config.is_keyword(t.word) {
-                term_freq.entry(t.word).or_insert((0, "")).0 += 1;
+                *term_freq.entry(t.word).or_insert(0) += 1;
             }
         });
-        let tagged = !allowed_pos.is_empty();
-        if tagged {
-            term_freq.retain(|word, (_, tag)| {
-                *tag = jieba.tag_of(word);
-                allowed(tag)
-            });
+        if !allowed_pos.is_empty() {
+            term_freq.retain(|word, _| allowed(jieba.tag_of(word)));
         }
 
-        let total: u64 = term_freq.values().map(|(tf, _)| tf).sum();
+        let total: u64 = term_freq.values().sum();
         // The `top_k` best so far, the worst of them at the root.
         let mut heap = BinaryHeap::with_capacity(top_k.min(term_freq.len()));
-        for (k, (tf, _)) in term_freq.iter() {
+        for (k, tf) in term_freq.iter() {
             let idf = self.idf_dict.get(*k).unwrap_or(&self.median_idf);
             let node = HeapNode {
                 tfidf: OrderedFloat(*tf as f64 * idf / total as f64),
@@ -272,15 +268,10 @@ impl KeywordExtract for TfIdf {
 
         let mut res = Vec::with_capacity(heap.len());
         while let Some(w) = heap.pop() {
-            let tag = if tagged {
-                term_freq.get(w.word).map_or("", |(_, tag)| tag)
-            } else {
-                jieba.tag_of(w.word)
-            };
             res.push(Keyword {
                 keyword: String::from(w.word),
                 weight: w.tfidf.into_inner(),
-                tag: String::from(tag),
+                tag: String::from(jieba.tag_of(w.word)),
             });
         }
 
@@ -289,7 +280,8 @@ impl KeywordExtract for TfIdf {
     }
 }
 
-#[cfg(test)]
+// These tests need the embedded dictionary for `Jieba::new`.
+#[cfg(all(test, feature = "default-dict"))]
 mod tests {
     use super::*;
 
@@ -308,5 +300,25 @@ mod tests {
 
         assert!(keywords(0, &[]).is_empty());
         assert!(keywords(0, &["n", "ns"]).is_empty());
+    }
+
+    #[test]
+    fn test_extract_keywords_tags_match_tag() {
+        let jieba = Jieba::new();
+        let extractor = TfIdf::default();
+        let sentence =
+            "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。iPhone15 卖了 3000 台，张尧很高兴。";
+        let tags: std::collections::HashMap<&str, &str> =
+            jieba.tag(sentence, true).into_iter().map(|t| (t.word, t.tag)).collect();
+
+        for pos in [vec![], vec!["n".to_string(), "ns".to_string(), "nr".to_string()]] {
+            let keywords = extractor.extract_keywords(&jieba, sentence, 100, pos.clone());
+            assert!(!keywords.is_empty());
+            for keyword in &keywords {
+                let tag = tags[keyword.keyword.as_str()];
+                assert_eq!(keyword.tag, tag, "tag of {}", keyword.keyword);
+                assert!(pos.is_empty() || pos.iter().any(|p| p == tag));
+            }
+        }
     }
 }
