@@ -518,8 +518,41 @@ fn for_each_span(text: &str, emit: impl FnMut(Span<'static>)) {
 
 /// The tag for an OOV word: the tag of the longest span the compound HMM
 /// finds in it (the last such span on ties), or `"x"` for an empty word.
+///
+/// The tag depends only on the word and the built-in model, and unknown
+/// words recur (names above all: in a novel, over half the lookups repeat
+/// an earlier word), so tags of short words are cached per thread.
 #[cfg(feature = "default-dict")]
 pub(crate) fn guess_tag(word: &str) -> &'static str {
+    // Longer words rarely recur and would make the cache costly to hold.
+    const MAX_CACHED_LEN: usize = 32;
+    // Bounds the cache at a few hundred KiB; when it fills it starts over.
+    const MAX_CACHED_WORDS: usize = 8192;
+
+    if word.len() > MAX_CACHED_LEN {
+        return guess_tag_uncached(word);
+    }
+    TAG_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(&tag) = cache.get(word) {
+            return tag;
+        }
+        let tag = guess_tag_uncached(word);
+        if cache.len() >= MAX_CACHED_WORDS {
+            cache.clear();
+        }
+        cache.insert(word.into(), tag);
+        tag
+    })
+}
+
+#[cfg(feature = "default-dict")]
+thread_local! {
+    static TAG_CACHE: RefCell<FxHashMap<Box<str>, &'static str>> = RefCell::new(FxHashMap::default());
+}
+
+#[cfg(feature = "default-dict")]
+fn guess_tag_uncached(word: &str) -> &'static str {
     let mut best: Option<(usize, &'static str)> = None;
     for_each_span(word, |(start, end, tag)| {
         let len = end - start;
