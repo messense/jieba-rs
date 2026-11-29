@@ -9,6 +9,9 @@ use crate::Jieba;
 
 type Weight = f64;
 
+/// Initial capacity of the per-call tables keyed by distinct word.
+const MAX_INITIAL_WORDS: usize = 1 << 10;
+
 /// The co-occurrence graph, in compressed sparse row form: the neighbours
 /// of vertex `v` are `dst[offsets[v]..offsets[v + 1]]`, and each carries the
 /// share of `dst`'s rank it hands to `v`, `edge weight / total weight out of
@@ -21,37 +24,41 @@ struct StateDiagram {
 }
 
 impl StateDiagram {
-    /// Build the graph of `size` vertices from undirected weighted edges.
+    /// Build the graph of `size` vertices from undirected weighted edges,
+    /// which `edges` must yield in the same order every time it is called.
     /// Each vertex's neighbours keep the order the edges were given in.
-    fn new(size: usize, edges: &[(usize, usize, Weight)]) -> Self {
+    fn new<I: Iterator<Item = (usize, usize, Weight)>>(size: usize, edges: impl Fn() -> I) -> Self {
         // Counting sort by source: each undirected edge is an entry in both
-        // endpoints' lists.
+        // endpoints' lists. Each vertex's total outgoing weight is summed in
+        // the order of its list, which is the order of the edges.
         let mut offsets = vec![0usize; size + 1];
-        for &(u, v, _) in edges {
+        let mut outflow = vec![0.0; size];
+        for (u, v, w) in edges() {
             offsets[u + 1] += 1;
             offsets[v + 1] += 1;
+            outflow[u] += w;
+            outflow[v] += w;
         }
         for i in 0..size {
             offsets[i + 1] += offsets[i];
         }
         let m = offsets[size];
         let mut dst = vec![0usize; m];
-        let mut weight = vec![0.0; m];
+        let mut share = vec![0.0; m];
+        // The next free entry of each list, which ends up at the start of
+        // the next list.
         let mut next = offsets[..size].to_vec();
-        for &(u, v, w) in edges {
+        for (u, v, w) in edges() {
             dst[next[u]] = v;
-            weight[next[u]] = w;
+            share[next[u]] = w;
             next[u] += 1;
             dst[next[v]] = u;
-            weight[next[v]] = w;
+            share[next[v]] = w;
             next[v] += 1;
         }
-
-        let mut outflow = vec![0.0; size];
-        for v in 0..size {
-            outflow[v] = weight[offsets[v]..offsets[v + 1]].iter().sum();
+        for (share, &d) in share.iter_mut().zip(&dst) {
+            *share /= outflow[d];
         }
-        let share = dst.iter().zip(&weight).map(|(&d, &w)| w / outflow[d]).collect();
 
         StateDiagram {
             damping_factor: 0.85,
@@ -175,14 +182,20 @@ impl KeywordExtract for TextRank {
         // segments into, about half of them candidates.
         let tokens_guess = sentence.len() / 4;
 
+        // Distinct words grow much more slowly than tokens, so the tables
+        // keyed by word start no larger than a long sentence needs and grow
+        // from there; sized by tokens, a long text would allocate, zero and
+        // fault in tables mostly left empty.
+        let words_guess = (tokens_guess / 2).min(MAX_INITIAL_WORDS);
+
         // Maps each word that passes `is_keyword` to its candidate id. A word
         // ruled out by its tag maps to `None`. Keeping it means the word is
         // tagged only once.
         let mut word2id: HashMap<&str, Option<usize>> =
-            HashMap::with_capacity_and_hasher(tokens_guess / 2, rustc_hash::FxBuildHasher);
+            HashMap::with_capacity_and_hasher(words_guess, rustc_hash::FxBuildHasher);
 
         // Each candidate word, by id.
-        let mut unique_words: Vec<&str> = Vec::with_capacity(tokens_guess / 2);
+        let mut unique_words: Vec<&str> = Vec::with_capacity(words_guess);
 
         // Per token, the id of its word if the token is a candidate. Tokens
         // that are not keep their position, so the window is over the
@@ -218,8 +231,8 @@ impl KeywordExtract for TextRank {
             }
         }
 
-        let edges: Vec<(usize, usize, Weight)> = cooccurence.iter().map(|(&(u, v), &c)| (u, v, c as f64)).collect();
-        let ranking_vector = StateDiagram::new(unique_words.len(), &edges).rank();
+        let edges = || cooccurence.iter().map(|(&(u, v), &c)| (u, v, c as f64));
+        let ranking_vector = StateDiagram::new(unique_words.len(), edges).rank();
 
         // The `top_k` best so far, the worst of them at the root.
         let mut heap = BinaryHeap::with_capacity(top_k.min(ranking_vector.len()));
@@ -279,7 +292,7 @@ mod tests {
 
     #[test]
     fn test_init_state_diagram() {
-        let diagram = StateDiagram::new(10, &[]);
+        let diagram = StateDiagram::new(10, std::iter::empty);
         assert_eq!(diagram.offsets.len(), 11);
         assert!(diagram.dst.is_empty());
     }
