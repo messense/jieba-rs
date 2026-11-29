@@ -95,17 +95,23 @@ impl KeywordExtractConfig {
 
     #[inline]
     pub(crate) fn is_keyword(&self, s: &str) -> bool {
-        let mut char_count = 0;
-        let mut has_uppercase = false;
-        for ch in s.chars() {
-            char_count += 1;
-            has_uppercase |= ch.is_uppercase();
-        }
-
-        if char_count < self.min_keyword_length() || self.stop_words_lookup.contains(s) {
+        // Only whether there are enough characters matters, so stop counting
+        // there.
+        if s.chars().take(self.min_keyword_length()).count() < self.min_keyword_length()
+            || self.stop_words_lookup.contains(s)
+        {
             return false;
         }
 
+        // Ideographs have no case; testing them would take a Unicode table
+        // lookup per character of nearly every word.
+        let has_uppercase = s.chars().any(|ch| {
+            if ch.is_ascii() {
+                ch.is_ascii_uppercase()
+            } else {
+                !crate::is_cjk_main(ch) && ch.is_uppercase()
+            }
+        });
         !has_uppercase || !self.stop_words_lookup.contains(&s.to_lowercase())
     }
 }
@@ -255,4 +261,37 @@ impl KeywordExtractConfigBuilder {
 /// Extracts keywords from a given sentence with the Jieba instance.
 pub trait KeywordExtract {
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeywordExtractConfig;
+
+    #[test]
+    fn test_is_keyword() {
+        let config = KeywordExtractConfig::builder()
+            .add_stop_word("ελλάδα")
+            .add_stop_word("北京")
+            .build();
+        // Too short, by characters rather than bytes.
+        assert!(!config.is_keyword("中"));
+        assert!(!config.is_keyword("a"));
+        assert!(config.is_keyword("中国"));
+        assert!(config.is_keyword("ab"));
+        // Stop words, as given and in upper or mixed case.
+        assert!(!config.is_keyword("北京"));
+        assert!(!config.is_keyword("the"));
+        assert!(!config.is_keyword("The"));
+        assert!(!config.is_keyword("THE"));
+        assert!(!config.is_keyword("ΕΛΛΆΔΑ"));
+        assert!(!config.is_keyword("Ελλάδα"));
+        // Upper case that does not lower to a stop word.
+        assert!(config.is_keyword("Theory"));
+        assert!(config.is_keyword("ΑΘΉΝΑ"));
+        assert!(config.is_keyword("中THE"));
+
+        let config = KeywordExtractConfig::builder().min_keyword_length(0).build();
+        assert!(config.is_keyword(""));
+        assert!(!config.is_keyword("AND"));
+    }
 }

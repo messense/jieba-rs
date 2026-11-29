@@ -238,7 +238,10 @@ impl KeywordExtract for TfIdf {
         // has the same tag wherever it occurs, so we can cut without
         // tagging and tag each distinct word once. Without a POS filter,
         // only the `top_k` words returned are tagged.
-        let mut term_freq: HashMap<&str, u64> = HashMap::default();
+        // Sized for the distinct words of a long sentence, at roughly one
+        // per eight bytes of Chinese text; a longer text grows it.
+        let mut term_freq: HashMap<&str, u64> =
+            HashMap::with_capacity_and_hasher((sentence.len() / 8).min(1 << 10), rustc_hash::FxBuildHasher);
         jieba.cut_each(sentence, self.config.use_hmm(), |t, _, _| {
             if self.config.is_keyword(t.word) {
                 *term_freq.entry(t.word).or_insert(0) += 1;
