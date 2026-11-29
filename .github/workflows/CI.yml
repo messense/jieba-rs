@@ -41,6 +41,21 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features --all --benches
 
+  test-no-default-dict:
+    name: Test without default-dict
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+      # Doctests build `Jieba::new()`, which needs the embedded dictionary,
+      # so only the unit and integration tests run here.
+      - name: Test with --no-default-features
+        run: cargo test -p jieba-rs --no-default-features --lib --tests
+      - name: Test with tfidf and textrank features
+        run: cargo test -p jieba-rs --no-default-features --features tfidf,textrank --lib --tests
+
   codecov:
     name: Code Coverage
     runs-on: ubuntu-latest

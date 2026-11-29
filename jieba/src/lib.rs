@@ -1269,16 +1269,20 @@ impl Jieba {
 
 #[cfg(test)]
 mod tests {
-    use super::{Jieba, SplitByCharacterClass, SplitState, TokenizeMode, is_han_default};
+    #[cfg(feature = "default-dict")]
+    use super::TokenizeMode;
+    use super::{Jieba, SplitByCharacterClass, SplitState, is_han_default};
     use expect_test::expect;
     use std::io::BufReader;
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_init_with_default_dict() {
         let _ = Jieba::new();
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_has_word() {
         let jieba = Jieba::new();
         assert!(jieba.has_word("中国"));
@@ -1315,6 +1319,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_all_skip_single_char() {
         let jieba = Jieba::new();
         let words: Vec<&str> = jieba.cut_all("a！！b").iter().map(|t| t.word).collect();
@@ -1322,6 +1327,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_default_crlf_and_whitespace() {
         let jieba = Jieba::new();
         let words: Vec<&str> = jieba.cut("x\r\n\ty", false).iter().map(|t| t.word).collect();
@@ -1329,6 +1335,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_all() {
         let jieba = Jieba::new();
         let tokens = jieba.cut_all("abc网球拍卖会def");
@@ -1346,6 +1353,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_no_hmm() {
         let jieba = Jieba::new();
         let tokens = jieba.cut("abc网球拍卖会def", false);
@@ -1354,6 +1362,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_no_hmm1() {
         let jieba = Jieba::new();
         let tokens = jieba.cut("abc网球拍卖会def！！？\r\n\t", false);
@@ -1363,6 +1372,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_with_hmm() {
         let jieba = Jieba::new();
         let tokens = jieba.cut("我们中出了一个叛徒", false);
@@ -1385,6 +1395,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_weicheng() {
         static WEICHENG_TXT: &str = include_str!("../../examples/weicheng/src/weicheng.txt");
         let jieba = Jieba::new();
@@ -1394,6 +1405,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_for_search() {
         let jieba = Jieba::new();
         let tokens = jieba.cut_for_search("南京市长江大桥", true);
@@ -1417,6 +1429,7 @@ mod tests {
     /// so a purely numeric fragment of a version number (the `6` of `3.6.3`)
     /// and a single character are left out.
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_for_search_offers_parts_of_alphanumeric_compounds() {
         let jieba = Jieba::new();
         let mut got = Vec::new();
@@ -1452,6 +1465,7 @@ mod tests {
     /// An offered part must address itself in the original text, so a caller can
     /// highlight what it matched.
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_for_search_part_offsets() {
         let jieba = Jieba::new();
         let sentence = "版本WES-5.4.5发布";
@@ -1472,6 +1486,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_tag() {
         let jieba = Jieba::new();
         let tags = jieba.tag(
@@ -1819,6 +1834,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_tokenize() {
         let jieba = Jieba::new();
         let tokens = jieba.tokenize("南京市长江大桥", TokenizeMode::Default, false);
@@ -2013,6 +2029,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_userdict() {
         let mut jieba = Jieba::new();
         let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, false);
@@ -2107,6 +2124,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_userdict_hmm() {
         let mut jieba = Jieba::new();
         let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, true);
@@ -2241,6 +2259,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_suggest_freq() {
         // NOTE: Following behaviors are aligned with original Jieba
 
@@ -2262,6 +2281,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_custom_lower_freq() {
         let mut jieba = Jieba::new();
 
@@ -2295,6 +2315,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_with_custom_hmm_model() {
         use crate::hmm::HmmModel;
 
