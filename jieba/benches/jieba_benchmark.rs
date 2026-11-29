@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 static JIEBA: LazyLock<Jieba> = LazyLock::new(Jieba::new);
+static EMPTY_JIEBA: LazyLock<Jieba> = LazyLock::new(Jieba::empty);
 static TFIDF_EXTRACTOR: LazyLock<TfIdf> = LazyLock::new(TfIdf::default);
 static TEXTRANK_EXTRACTOR: LazyLock<TextRank> = LazyLock::new(TextRank::default);
 static WEICHENG_TXT: &str = include_str!("../../examples/weicheng/src/weicheng.txt");
@@ -24,10 +25,20 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
     group.finish();
 
+    // The one-time POS model build that the first `tag` call pays.
+    let mut group = c.benchmark_group("jieba");
+    group.bench_function("posseg_load", |b| {
+        b.iter(|| black_box(jieba_rs::__bench_load_posseg_data()))
+    });
+    group.finish();
+
     let mut group = c.benchmark_group("cut");
     group.throughput(Throughput::Bytes(SENTENCE.len() as u64));
     group.bench_function("no_hmm", |b| b.iter(|| JIEBA.cut(black_box(SENTENCE), false)));
     group.bench_function("with_hmm", |b| b.iter(|| JIEBA.cut(black_box(SENTENCE), true)));
+    // No dictionary: every character goes through the HMM, as for text
+    // full of out-of-vocabulary words.
+    group.bench_function("hmm_only", |b| b.iter(|| EMPTY_JIEBA.cut(black_box(SENTENCE), true)));
     group.bench_function("cut_all", |b| b.iter(|| JIEBA.cut_all(black_box(SENTENCE))));
     group.bench_function("cut_for_search", |b| {
         b.iter(|| JIEBA.cut_for_search(black_box(SENTENCE), true))

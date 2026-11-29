@@ -106,6 +106,14 @@ mod keywords;
 mod posseg;
 mod trie;
 
+/// Builds the POS-tagging model from scratch, the one-time cost of the first
+/// `tag` call. Benchmark support only, not part of the public API.
+#[doc(hidden)]
+#[cfg(feature = "default-dict")]
+pub fn __bench_load_posseg_data() -> impl Sized {
+    posseg::load_posseg_data()
+}
+
 #[cfg(feature = "default-dict")]
 include_flate::flate!(static DEFAULT_DICT: str from "src/data/dict.txt" with zstd);
 
