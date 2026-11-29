@@ -158,27 +158,47 @@ impl KeywordExtract for TextRank {
     /// );
     /// ```
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword> {
+        // Nothing to return, so skip cutting and tagging.
+        if top_k == 0 {
+            return Vec::new();
+        }
+
         // A handful of tags at most, so a scan beats building a set.
         let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
+        let tagged = !allowed_pos.is_empty();
 
         // Sized for the roughly one token per four bytes that Chinese text
         // segments into, about half of them candidates.
         let tokens_guess = sentence.len() / 4;
-        let mut word2id: HashMap<&str, usize> =
+
+        // Maps each word that passes `is_keyword` to its candidate id. A word
+        // ruled out by its tag maps to `None`. Keeping it means the word is
+        // tagged only once.
+        let mut word2id: HashMap<&str, Option<usize>> =
             HashMap::with_capacity_and_hasher(tokens_guess / 2, rustc_hash::FxBuildHasher);
-        // Each candidate word with the tag of its first occurrence, by id.
+
+        // Each candidate word with its tag, by id. Without a POS filter, the
+        // tag stays `""` here.
         let mut unique_words: Vec<(&str, &str)> = Vec::with_capacity(tokens_guess / 2);
+
         // Per token, the id of its word if the token is a candidate. Tokens
         // that are not keep their position, so the window is over the
         // original token positions.
         let mut candidate_ids: Vec<Option<usize>> = Vec::with_capacity(tokens_guess);
-        jieba.tag_each(sentence, self.config.use_hmm(), |t| {
-            let id = if allowed(t.tag) && self.config.is_keyword(t.word) {
+
+        // A word has the same tag wherever it occurs, so we can cut without
+        // tagging, and tag each distinct word at most once. If the POS filter
+        // is empty, we tag only the `top_k` words that are returned.
+        jieba.cut_each(sentence, self.config.use_hmm(), |t, _, _| {
+            let id = if self.config.is_keyword(t.word) {
                 let next_id = unique_words.len();
-                Some(*word2id.entry(t.word).or_insert_with(|| {
-                    unique_words.push((t.word, t.tag));
-                    next_id
-                }))
+                *word2id.entry(t.word).or_insert_with(|| {
+                    let tag = if tagged { jieba.tag_of(t.word) } else { "" };
+                    allowed(tag).then(|| {
+                        unique_words.push((t.word, tag));
+                        next_id
+                    })
+                })
             } else {
                 None
             };
@@ -194,10 +214,6 @@ impl KeywordExtract for TextRank {
                 let entry = cooccurence.entry((u, v)).or_insert(0);
                 *entry += 1;
             }
-        }
-
-        if top_k == 0 {
-            return Vec::new();
         }
 
         let edges: Vec<(usize, usize, Weight)> = cooccurence.iter().map(|(&(u, v), &c)| (u, v, c as f64)).collect();
@@ -222,6 +238,7 @@ impl KeywordExtract for TextRank {
         let mut res = Vec::with_capacity(heap.len());
         while let Some(w) = heap.pop() {
             let (word, tag) = unique_words[w.word_id];
+            let tag = if tagged { tag } else { jieba.tag_of(word) };
             res.push(Keyword {
                 keyword: word.to_string(),
                 weight: w.rank.into_inner(),
@@ -280,5 +297,22 @@ mod tests {
         assert!(!keywords.is_empty());
         assert!(keywords.iter().all(|keyword| keyword.keyword.chars().count() >= 2));
         assert!(keywords.iter().all(|keyword| keyword.keyword != "股票"));
+    }
+
+    #[test]
+    fn test_extract_keywords_top_k_zero() {
+        let jieba = Jieba::new();
+        let extractor = TextRank::default();
+        let sentence = "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。";
+        let keywords = |top_k, pos: &[&str]| {
+            let allowed_pos = pos.iter().map(|p| p.to_string()).collect();
+            extractor.extract_keywords(&jieba, sentence, top_k, allowed_pos)
+        };
+
+        assert!(!keywords(1, &[]).is_empty());
+        assert!(!keywords(1, &["n", "ns"]).is_empty());
+
+        assert!(keywords(0, &[]).is_empty());
+        assert!(keywords(0, &["n", "ns"]).is_empty());
     }
 }
