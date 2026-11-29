@@ -269,55 +269,49 @@ fn viterbi(chars: &[(u32, char)], params: &impl HmmParams, hmm_context: &mut Hmm
 
 /// Cut the run `chars` of `text`, which ends at byte `run_end`, along the
 /// best state sequence.
-#[allow(non_snake_case)]
+/// Cut `chars`, the characters of `text` up to byte `run_end`, along the
+/// best state path, calling `words(word, characters in it)` for each word.
 fn cut_internal<'a>(
     text: &'a str,
     chars: &[(u32, char)],
     run_end: usize,
-    words: &mut impl FnMut(&'a str),
+    words: &mut impl FnMut(&'a str, usize),
     params: &impl HmmParams,
     hmm_context: &mut HmmContext,
 ) {
     viterbi(chars, params, hmm_context);
-    let mut begin = chars[0].0 as usize;
-    let mut next_byte_offset = begin;
+    let path = &hmm_context.best_path[..chars.len()];
 
-    for (i, &(curr_byte_offset, _)) in chars.iter().enumerate() {
-        let curr_byte_offset = curr_byte_offset as usize;
-        let state = hmm_context.best_path[i];
-        match state {
-            State::Begin => begin = curr_byte_offset,
-            State::End => {
-                let byte_start = begin;
-                let byte_end = chars.get(i + 1).map_or(run_end, |&(offset, _)| offset as usize);
-                words(&text[byte_start..byte_end]);
-                next_byte_offset = byte_end;
-            }
-            State::Single => {
-                let byte_start = curr_byte_offset;
-                let byte_end = chars.get(i + 1).map_or(run_end, |&(offset, _)| offset as usize);
-                words(&text[byte_start..byte_end]);
-                next_byte_offset = byte_end;
-            }
-            State::Middle => { /* do nothing */ }
+    // A word ends at every End or Single state, the two odd ones, and the
+    // next word starts right after: the path only steps to Begin or Single
+    // from End or Single, and to Middle or End from Begin or Middle, so a
+    // Begin always sits right after the end of a word (or at the start).
+    // Testing that one bit rather than matching all four states leaves one
+    // branch per character instead of a hard-to-predict multiway one.
+    const _: () = assert!(State::End as u8 & 1 == 1 && State::Single as u8 & 1 == 1);
+    const _: () = assert!(State::Begin as u8 & 1 == 0 && State::Middle as u8 & 1 == 0);
+    let mut begin = 0;
+    for (i, &state) in path.iter().enumerate() {
+        if state as u8 & 1 != 0 {
+            let byte_start = chars[begin].0 as usize;
+            let byte_end = chars.get(i + 1).map_or(run_end, |&(offset, _)| offset as usize);
+            words(&text[byte_start..byte_end], i + 1 - begin);
+            begin = i + 1;
         }
     }
 
-    if next_byte_offset < run_end {
-        let byte_start = next_byte_offset;
-        words(&text[byte_start..run_end]);
+    // The path ends in End or Single, so nothing is left over; kept for
+    // safety should that ever change.
+    if begin < chars.len() {
+        words(&text[chars[begin].0 as usize..run_end], chars.len() - begin);
     }
 }
 
-/// Cut the characters `chars` of `text` (byte offsets into `text` and
-/// values, already decoded by the caller) with the HMM: runs of the
-/// characters the model covers go through Viterbi, anything else is split
-/// like `RE_SKIP` did.
 #[allow(non_snake_case)]
 pub(crate) fn cut_with_allocated_memory<'a>(
     text: &'a str,
     chars: &[(u32, char)],
-    words: &mut impl FnMut(&'a str),
+    words: &mut impl FnMut(&'a str, usize),
     params: &impl HmmParams,
     hmm_context: &mut HmmContext,
 ) {
@@ -338,14 +332,14 @@ pub(crate) fn cut_with_allocated_memory<'a>(
             if j - i > 1 {
                 cut_internal(text, &chars[i..j], end, words, params, hmm_context);
             } else {
-                words(&text[start..end]);
+                words(&text[start..end], 1);
             }
         } else {
             for x in HmmSkipSplitter::new(&text[start..end]) {
                 if x.is_empty() {
                     continue;
                 }
-                words(x);
+                words(x, crate::char_count(x));
             }
         }
         i = j;
@@ -485,7 +479,10 @@ mod tests {
         cut_with_allocated_memory(
             sentence,
             &chars,
-            &mut |word| words.push(word),
+            &mut |word, count| {
+                assert_eq!(count, word.chars().count());
+                words.push(word)
+            },
             &BuiltinHmm,
             &mut hmm_context,
         )

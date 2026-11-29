@@ -908,8 +908,7 @@ impl Jieba {
     ) {
         let run = &chars[x..y];
         let mut x = x;
-        let mut words = |word: &'a str| {
-            let count = char_count(word);
+        let mut words = |word: &'a str, count: usize| {
             words(word, NO_MATCH, count, x);
             x += count;
         };
