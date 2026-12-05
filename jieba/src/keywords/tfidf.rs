@@ -467,26 +467,16 @@ fn insert_spilled<'a>(map: &mut HashMap<&'a str, (u64, u64, i32)>, w: &'a str, h
 }
 
 impl TfIdf {
-    #[cold]
-    #[inline(never)]
-    fn finish_spilled(
+    fn collect_top_k_heap<'a>(
         &self,
         jieba: &Jieba,
-        mut map: HashMap<&str, (u64, u64, i32)>,
+        entries: impl Iterator<Item = (&'a str, u64, u64, i32)>,
+        cap_hint: usize,
+        inv_total: f64,
         top_k: usize,
-        allowed_pos: &[String],
     ) -> Vec<Keyword> {
-        if !allowed_pos.is_empty() {
-            map.retain(|word, &mut (_, _, hint)| {
-                let tag = jieba.resolve_tag(word, hint, false);
-                allowed_pos.iter().any(|p| p == tag)
-            });
-        }
-        let total: u64 = map.values().map(|v| v.0).sum();
-        let inv_total = 1.0 / (total as f64);
-
-        let mut heap = BinaryHeap::with_capacity(top_k.min(map.len()));
-        for (&word, &(tf, h, hint)) in &map {
+        let mut heap = BinaryHeap::with_capacity(top_k.min(cap_hint));
+        for (word, tf, h, hint) in entries {
             let idf = self.lookup_idf(word, h);
             let node = HeapNode {
                 tfidf: OrderedFloat(tf as f64 * idf * inv_total),
@@ -511,6 +501,32 @@ impl TfIdf {
         }
         res.reverse();
         res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_spilled(
+        &self,
+        jieba: &Jieba,
+        mut map: HashMap<&str, (u64, u64, i32)>,
+        top_k: usize,
+        allowed_pos: &[String],
+    ) -> Vec<Keyword> {
+        if !allowed_pos.is_empty() {
+            map.retain(|word, &mut (_, _, hint)| {
+                let tag = jieba.resolve_tag(word, hint, false);
+                allowed_pos.iter().any(|p| p == tag)
+            });
+        }
+        let total: u64 = map.values().map(|v| v.0).sum();
+        let inv_total = 1.0 / (total as f64);
+        self.collect_top_k_heap(
+            jieba,
+            map.iter().map(|(&word, &(tf, h, hint))| (word, tf, h, hint)),
+            map.len(),
+            inv_total,
+            top_k,
+        )
     }
 }
 
@@ -683,32 +699,13 @@ impl KeywordExtract for TfIdf {
             return res;
         }
 
-        let mut heap = BinaryHeap::with_capacity(top_k.min(small_len));
-        for &(word, tf, h, hint) in &small_entries[..small_len] {
-            let idf = self.lookup_idf(word, h);
-            let node = HeapNode {
-                tfidf: OrderedFloat(tf as f64 * idf * inv_total),
-                word,
-                hint,
-            };
-            if heap.len() < top_k {
-                heap.push(node);
-            } else if let Some(mut worst) = heap.peek_mut()
-                && node < *worst
-            {
-                *worst = node;
-            }
-        }
-        let mut res = Vec::with_capacity(heap.len());
-        while let Some(w) = heap.pop() {
-            res.push(Keyword {
-                keyword: String::from(w.word),
-                weight: w.tfidf.into_inner(),
-                tag: String::from(jieba.resolve_tag(w.word, w.hint, false)),
-            });
-        }
-        res.reverse();
-        res
+        self.collect_top_k_heap(
+            jieba,
+            small_entries[..small_len].iter().copied(),
+            small_len,
+            inv_total,
+            top_k,
+        )
     }
 }
 

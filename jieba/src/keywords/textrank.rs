@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::hash::{BuildHasher, Hasher};
@@ -89,18 +88,6 @@ impl StateDiagram {
     }
 }
 
-/// Reusable scratch for the dense small-graph fast path (zero per-call heap allocations).
-#[derive(Default)]
-struct SmallGraphScratch {
-    adj: Vec<u32>,
-    dst: Vec<u8>,
-    share: Vec<f64>,
-}
-
-thread_local! {
-    static SMALL_SCRATCH: RefCell<SmallGraphScratch> = RefCell::new(SmallGraphScratch::default());
-}
-
 /// Text rank keywords' extraction.
 ///
 /// Requires `textrank` feature to be enabled.
@@ -181,6 +168,71 @@ fn insert_top_small(buf: &mut [HeapNode], len: &mut usize, top_k: usize, node: H
     }
 }
 
+const EMPTY_SLOT: u8 = u8::MAX;
+const REJECTED_ID: u8 = 0xFE;
+
+struct Spilled<'a> {
+    word2id: HashMap<&'a str, Option<usize>>,
+    unique_words: Vec<(&'a str, i32)>,
+    candidate_ids: Vec<Option<usize>>,
+}
+
+#[cold]
+#[inline(never)]
+fn spill_textrank<'a>(
+    small_seen: &[(&'a str, u64, u8)],
+    small_unique: &[(&'a str, i32)],
+    small_cands: &[u8],
+    sentence_len: usize,
+) -> Spilled<'a> {
+    let tokens_guess = (sentence_len / 4).max(small_cands.len() + 1);
+    let words_guess = (tokens_guess / 2).clamp(small_seen.len() + 1, MAX_INITIAL_WORDS);
+    let mut word2id: HashMap<&str, Option<usize>> =
+        HashMap::with_capacity_and_hasher(words_guess, rustc_hash::FxBuildHasher);
+    for &(sw, _, sid) in small_seen {
+        word2id.insert(sw, if sid == REJECTED_ID { None } else { Some(sid as usize) });
+    }
+    let mut unique_words = Vec::with_capacity(words_guess);
+    unique_words.extend_from_slice(small_unique);
+    let mut candidate_ids = Vec::with_capacity(tokens_guess);
+    for &cb in small_cands {
+        candidate_ids.push(if cb >= REJECTED_ID { None } else { Some(cb as usize) });
+    }
+    Spilled {
+        word2id,
+        unique_words,
+        candidate_ids,
+    }
+}
+
+fn collect_top_k_heap(jieba: &Jieba, ranking: &[f64], unique_words: &[(&str, i32)], top_k: usize) -> Vec<Keyword> {
+    let mut heap = BinaryHeap::with_capacity(top_k.min(ranking.len()));
+    for (k, &v) in ranking.iter().enumerate() {
+        let node = HeapNode {
+            rank: OrderedFloat(v * 1e10),
+            word_id: k,
+        };
+        if heap.len() < top_k {
+            heap.push(node);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && node < *worst
+        {
+            *worst = node;
+        }
+    }
+    let mut res = Vec::with_capacity(heap.len());
+    while let Some(w) = heap.pop() {
+        let (word, hint) = unique_words[w.word_id];
+        res.push(Keyword {
+            keyword: word.to_string(),
+            weight: w.rank.into_inner(),
+            tag: String::from(jieba.resolve_tag(word, hint, false)),
+        });
+    }
+    res.reverse();
+    res
+}
+
 impl KeywordExtract for TextRank {
     /// Uses TextRank algorithm to extract the `top_k` keywords from `sentence`.
     ///
@@ -229,13 +281,11 @@ impl KeywordExtract for TextRank {
             }
         };
 
-        // Zero-allocation stack path for small inputs (<= 64 distinct words, <= 256 tokens).
-        const SMALL_MAX_WORDS: usize = 64;
-        const SMALL_SLOTS: usize = 128;
+        // Zero-allocation stack path for small inputs (<= 32 distinct words, <= 256 tokens).
+        const SMALL_MAX_WORDS: usize = 32;
+        const SMALL_SLOTS: usize = 64;
         const SMALL_MASK: usize = SMALL_SLOTS - 1;
         const SMALL_MAX_TOKENS: usize = 256;
-        const EMPTY_SLOT: u8 = u8::MAX;
-        const REJECTED_ID: u8 = 0xFE;
 
         use std::mem::MaybeUninit;
         let mut small_slots = [EMPTY_SLOT; SMALL_SLOTS];
@@ -258,12 +308,6 @@ impl KeywordExtract for TextRank {
             unsafe { std::slice::from_raw_parts_mut(small_cands_uninit.as_mut_ptr() as *mut u8, SMALL_MAX_TOKENS) };
         let mut small_cands_len = 0usize;
 
-        // Spilled fallback state for longer texts.
-        struct Spilled<'a> {
-            word2id: HashMap<&'a str, Option<usize>>,
-            unique_words: Vec<(&'a str, i32)>,
-            candidate_ids: Vec<Option<usize>>,
-        }
         let mut spilled: Option<Spilled<'_>> = None;
 
         jieba.cut_each(sentence, self.config.use_hmm(), |t, hint, _| {
@@ -316,32 +360,20 @@ impl KeywordExtract for TextRank {
                     small_seen_len += 1;
                     assigned
                 } else {
-                    // Spill to heap-backed structures.
-                    let tokens_guess = (sentence.len() / 4).max(small_cands_len + 1);
-                    let words_guess = (tokens_guess / 2).clamp(small_seen_len + 1, MAX_INITIAL_WORDS);
-                    let mut word2id: HashMap<&str, Option<usize>> =
-                        HashMap::with_capacity_and_hasher(words_guess, rustc_hash::FxBuildHasher);
-                    for &(sw, _, sid) in &small_seen[..small_seen_len] {
-                        word2id.insert(sw, if sid == REJECTED_ID { None } else { Some(sid as usize) });
-                    }
-                    let mut unique_words = Vec::with_capacity(words_guess);
-                    unique_words.extend_from_slice(&small_unique[..small_unique_len]);
-                    let mut candidate_ids = Vec::with_capacity(tokens_guess);
-                    for &cb in &small_cands[..small_cands_len] {
-                        candidate_ids.push(if cb >= REJECTED_ID { None } else { Some(cb as usize) });
-                    }
-                    let next_id = unique_words.len();
+                    let mut sp = spill_textrank(
+                        &small_seen[..small_seen_len],
+                        &small_unique[..small_unique_len],
+                        &small_cands[..small_cands_len],
+                        sentence.len(),
+                    );
+                    let next_id = sp.unique_words.len();
                     let cur_id = allowed(w, hint).then(|| {
-                        unique_words.push((w, hint));
+                        sp.unique_words.push((w, hint));
                         next_id
                     });
-                    word2id.insert(w, cur_id);
-                    candidate_ids.push(cur_id);
-                    spilled = Some(Spilled {
-                        word2id,
-                        unique_words,
-                        candidate_ids,
-                    });
+                    sp.word2id.insert(w, cur_id);
+                    sp.candidate_ids.push(cur_id);
+                    spilled = Some(sp);
                     return;
                 }
             } else {
@@ -352,29 +384,18 @@ impl KeywordExtract for TextRank {
                 small_cands[small_cands_len] = id_byte;
                 small_cands_len += 1;
             } else {
-                let tokens_guess = (sentence.len() / 4).max(small_cands_len + 1);
-                let words_guess = (tokens_guess / 2).clamp(small_seen_len + 1, MAX_INITIAL_WORDS);
-                let mut word2id: HashMap<&str, Option<usize>> =
-                    HashMap::with_capacity_and_hasher(words_guess, rustc_hash::FxBuildHasher);
-                for &(sw, _, sid) in &small_seen[..small_seen_len] {
-                    word2id.insert(sw, if sid == REJECTED_ID { None } else { Some(sid as usize) });
-                }
-                let mut unique_words = Vec::with_capacity(words_guess);
-                unique_words.extend_from_slice(&small_unique[..small_unique_len]);
-                let mut candidate_ids = Vec::with_capacity(tokens_guess);
-                for &cb in &small_cands[..small_cands_len] {
-                    candidate_ids.push(if cb >= REJECTED_ID { None } else { Some(cb as usize) });
-                }
-                candidate_ids.push(if id_byte >= REJECTED_ID {
+                let mut sp = spill_textrank(
+                    &small_seen[..small_seen_len],
+                    &small_unique[..small_unique_len],
+                    &small_cands[..small_cands_len],
+                    sentence.len(),
+                );
+                sp.candidate_ids.push(if id_byte >= REJECTED_ID {
                     None
                 } else {
                     Some(id_byte as usize)
                 });
-                spilled = Some(Spilled {
-                    word2id,
-                    unique_words,
-                    candidate_ids,
-                });
+                spilled = Some(sp);
             }
         });
 
@@ -387,175 +408,100 @@ impl KeywordExtract for TextRank {
             return Vec::new();
         }
 
-        // Fast dense PageRank on stack for tiny graphs (n <= 24): zero TLS,
-        // zero CSR build, zero indirect gather, NEON f64x2 vectorized dot products!
+        // Stack-allocated CSR Gauss-Seidel PageRank for `n <= 32` (zero heap/TLS overhead).
         let mut ranking = [0.0f64; SMALL_MAX_WORDS];
         let default_w = 1.0 / (n as f64);
-        for r in &mut ranking[..n] {
-            *r = default_w;
-        }
+        ranking[..n].fill(default_w);
 
-        const DENSE_MAX: usize = 24;
-        if n <= DENSE_MAX {
-            let mut adj_uninit = [MaybeUninit::<u16>::uninit(); DENSE_MAX * DENSE_MAX];
-            let adj = unsafe {
-                let s = std::slice::from_raw_parts_mut(adj_uninit.as_mut_ptr() as *mut u16, n * n);
-                s.fill(0);
-                s
-            };
-            let mut row_mask = [0u32; DENSE_MAX];
-            let mut outflow = [0u32; DENSE_MAX];
+        let mut adj_uninit = [MaybeUninit::<u16>::uninit(); SMALL_MAX_WORDS * SMALL_MAX_WORDS];
+        let adj = unsafe {
+            let s = std::slice::from_raw_parts_mut(adj_uninit.as_mut_ptr() as *mut u16, n * n);
+            s.fill(0);
+            s
+        };
+        let mut row_mask = [0u32; SMALL_MAX_WORDS];
+        let mut outflow = [0u32; SMALL_MAX_WORDS];
 
-            let span = self.span;
-            for i in 0..small_cands_len {
-                let u = unsafe { *small_cands.get_unchecked(i) };
-                if u >= REJECTED_ID {
+        let span = self.span;
+        for i in 0..small_cands_len {
+            let u = unsafe { *small_cands.get_unchecked(i) };
+            if u >= REJECTED_ID {
+                continue;
+            }
+            let u = u as usize;
+            let end = (i + span).min(small_cands_len);
+            for j in (i + 1)..end {
+                let v = unsafe { *small_cands.get_unchecked(j) };
+                if v >= REJECTED_ID {
                     continue;
                 }
-                let u = u as usize;
-                let end = (i + span).min(small_cands_len);
-                for j in (i + 1)..end {
-                    let v = unsafe { *small_cands.get_unchecked(j) };
-                    if v >= REJECTED_ID {
-                        continue;
-                    }
-                    let v = v as usize;
-                    unsafe {
-                        *adj.get_unchecked_mut(u * n + v) += 1;
-                        *adj.get_unchecked_mut(v * n + u) += 1;
-                    }
-                    row_mask[u] |= 1u32 << v;
-                    row_mask[v] |= 1u32 << u;
-                    outflow[u] += 1;
-                    outflow[v] += 1;
+                let v = v as usize;
+                unsafe {
+                    *adj.get_unchecked_mut(u * n + v) += 1;
+                    *adj.get_unchecked_mut(v * n + u) += 1;
                 }
+                row_mask[u] |= 1u32 << v;
+                row_mask[v] |= 1u32 << u;
+                outflow[u] += 1;
+                outflow[v] += 1;
             }
+        }
 
-            const D: f64 = 0.85;
-            const ONE_MINUS_D: f64 = 1.0 - D;
-            let mut scale = [0.0f64; DENSE_MAX];
-            for j in 0..n {
-                if outflow[j] > 0 {
-                    scale[j] = D / (outflow[j] as f64);
+        const D: f64 = 0.85;
+        const ONE_MINUS_D: f64 = 1.0 - D;
+        let mut scale = [0.0f64; SMALL_MAX_WORDS];
+        for j in 0..n {
+            if outflow[j] > 0 {
+                scale[j] = D / (outflow[j] as f64);
+            }
+        }
+
+        let mut dst_uninit = [MaybeUninit::<u8>::uninit(); SMALL_MAX_WORDS * SMALL_MAX_WORDS];
+        let mut share_uninit = [MaybeUninit::<f64>::uninit(); SMALL_MAX_WORDS * SMALL_MAX_WORDS];
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(dst_uninit.as_mut_ptr() as *mut u8, SMALL_MAX_WORDS * SMALL_MAX_WORDS)
+        };
+        let share = unsafe {
+            std::slice::from_raw_parts_mut(share_uninit.as_mut_ptr() as *mut f64, SMALL_MAX_WORDS * SMALL_MAX_WORDS)
+        };
+        let mut offsets = [0u16; SMALL_MAX_WORDS + 1];
+        let mut m = 0usize;
+        for i in 0..n {
+            offsets[i] = m as u16;
+            let row = i * n;
+            let mut bits = row_mask[i];
+            while bits != 0 {
+                let j = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let w = unsafe { *adj.get_unchecked(row + j) };
+                unsafe {
+                    *dst.get_unchecked_mut(m) = j as u8;
+                    *share.get_unchecked_mut(m) = (w as f64) * scale[j];
                 }
+                m += 1;
             }
+        }
+        offsets[n] = m as u16;
 
-            let mut dst_uninit = [MaybeUninit::<u8>::uninit(); DENSE_MAX * DENSE_MAX];
-            let mut share_uninit = [MaybeUninit::<f64>::uninit(); DENSE_MAX * DENSE_MAX];
-            let dst =
-                unsafe { std::slice::from_raw_parts_mut(dst_uninit.as_mut_ptr() as *mut u8, DENSE_MAX * DENSE_MAX) };
-            let share =
-                unsafe { std::slice::from_raw_parts_mut(share_uninit.as_mut_ptr() as *mut f64, DENSE_MAX * DENSE_MAX) };
-            let mut offsets = [0u16; DENSE_MAX + 1];
-            let mut m = 0usize;
+        for _ in 0..20 {
             for i in 0..n {
-                offsets[i] = m as u16;
-                let row = i * n;
-                let mut bits = row_mask[i];
-                while bits != 0 {
-                    let j = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let w = unsafe { *adj.get_unchecked(row + j) };
-                    unsafe {
-                        *dst.get_unchecked_mut(m) = j as u8;
-                        *share.get_unchecked_mut(m) = (w as f64) * scale[j];
-                    }
-                    m += 1;
+                let mut k = offsets[i] as usize;
+                let end = offsets[i + 1] as usize;
+                let mut s0 = ONE_MINUS_D;
+                let mut s1 = 0.0f64;
+                while k + 2 <= end {
+                    let d0 = unsafe { *dst.get_unchecked(k) } as usize;
+                    let d1 = unsafe { *dst.get_unchecked(k + 1) } as usize;
+                    s0 += unsafe { *share.get_unchecked(k) * *ranking.get_unchecked(d0) };
+                    s1 += unsafe { *share.get_unchecked(k + 1) * *ranking.get_unchecked(d1) };
+                    k += 2;
                 }
+                if k < end {
+                    let d0 = unsafe { *dst.get_unchecked(k) } as usize;
+                    s0 += unsafe { *share.get_unchecked(k) * *ranking.get_unchecked(d0) };
+                }
+                ranking[i] = s0 + s1;
             }
-            offsets[n] = m as u16;
-
-            for _ in 0..20 {
-                for i in 0..n {
-                    let mut k = offsets[i] as usize;
-                    let end = offsets[i + 1] as usize;
-                    let mut s0 = ONE_MINUS_D;
-                    let mut s1 = 0.0f64;
-                    while k + 2 <= end {
-                        let d0 = unsafe { *dst.get_unchecked(k) } as usize;
-                        let d1 = unsafe { *dst.get_unchecked(k + 1) } as usize;
-                        s0 += unsafe { *share.get_unchecked(k) * *ranking.get_unchecked(d0) };
-                        s1 += unsafe { *share.get_unchecked(k + 1) * *ranking.get_unchecked(d1) };
-                        k += 2;
-                    }
-                    if k < end {
-                        let d0 = unsafe { *dst.get_unchecked(k) } as usize;
-                        s0 += unsafe { *share.get_unchecked(k) * *ranking.get_unchecked(d0) };
-                    }
-                    ranking[i] = s0 + s1;
-                }
-            }
-        } else {
-            let mut outflow = [0u32; SMALL_MAX_WORDS];
-            let mut offsets = [0u32; SMALL_MAX_WORDS + 1];
-
-            SMALL_SCRATCH.with(|sc| {
-                let mut sc = sc.borrow_mut();
-                let SmallGraphScratch { adj, dst, share } = &mut *sc;
-                let nn = n * n;
-                adj.clear();
-                adj.resize(nn, 0);
-
-                let span = self.span;
-                for i in 0..small_cands_len {
-                    let u = unsafe { *small_cands.get_unchecked(i) };
-                    if u >= REJECTED_ID {
-                        continue;
-                    }
-                    let u = u as usize;
-                    let end = (i + span).min(small_cands_len);
-                    for j in (i + 1)..end {
-                        let v = unsafe { *small_cands.get_unchecked(j) };
-                        if v >= REJECTED_ID {
-                            continue;
-                        }
-                        let v = v as usize;
-                        unsafe {
-                            *adj.get_unchecked_mut(u * n + v) += 1;
-                            *adj.get_unchecked_mut(v * n + u) += 1;
-                        }
-                        outflow[u] += 1;
-                        outflow[v] += 1;
-                    }
-                }
-
-                const D: f64 = 0.85;
-                const ONE_MINUS_D: f64 = 1.0 - D;
-                let mut scale = [0.0f64; SMALL_MAX_WORDS];
-                for i in 0..n {
-                    if outflow[i] > 0 {
-                        scale[i] = D / (outflow[i] as f64);
-                    }
-                }
-
-                dst.clear();
-                share.clear();
-                for (i, off) in offsets.iter_mut().enumerate().take(n) {
-                    *off = dst.len() as u32;
-                    let row = i * n;
-                    for (j, &sc_j) in scale.iter().enumerate().take(n) {
-                        let w = unsafe { *adj.get_unchecked(row + j) };
-                        if w != 0 {
-                            dst.push(j as u8);
-                            share.push((w as f64) * sc_j);
-                        }
-                    }
-                }
-                offsets[n] = dst.len() as u32;
-
-                for _ in 0..20 {
-                    for i in 0..n {
-                        let start = offsets[i] as usize;
-                        let end = offsets[i + 1] as usize;
-                        let mut s = 0.0f64;
-                        for k in start..end {
-                            let d = unsafe { *dst.get_unchecked(k) } as usize;
-                            s += unsafe { *share.get_unchecked(k) * *ranking.get_unchecked(d) };
-                        }
-                        ranking[i] = ONE_MINUS_D + s;
-                    }
-                }
-            });
         }
 
         const SMALL_TOP: usize = 16;
@@ -588,36 +534,13 @@ impl KeywordExtract for TextRank {
             return res;
         }
 
-        let mut heap = BinaryHeap::with_capacity(top_k.min(n));
-        for (k, &v) in ranking[..n].iter().enumerate() {
-            let node = HeapNode {
-                rank: OrderedFloat(v * 1e10),
-                word_id: k,
-            };
-            if heap.len() < top_k {
-                heap.push(node);
-            } else if let Some(mut worst) = heap.peek_mut()
-                && node < *worst
-            {
-                *worst = node;
-            }
-        }
-        let mut res = Vec::with_capacity(heap.len());
-        while let Some(w) = heap.pop() {
-            let (word, hint) = small_unique[w.word_id];
-            res.push(Keyword {
-                keyword: word.to_string(),
-                weight: w.rank.into_inner(),
-                tag: String::from(jieba.resolve_tag(word, hint, false)),
-            });
-        }
-        res.reverse();
-        res
+        collect_top_k_heap(jieba, &ranking[..n], &small_unique[..n], top_k)
     }
 }
 
 impl TextRank {
     #[cold]
+    #[inline(never)]
     fn finish_large(
         &self,
         jieba: &Jieba,
@@ -638,34 +561,7 @@ impl TextRank {
 
         let edges = || cooccurence.iter().map(|(&(u, v), &c)| (u, v, c as f64));
         let ranking_vector = StateDiagram::new(unique_words.len(), edges).rank();
-
-        let mut heap = BinaryHeap::with_capacity(top_k.min(ranking_vector.len()));
-        for (k, v) in ranking_vector.iter().enumerate() {
-            let node = HeapNode {
-                rank: OrderedFloat(v * 1e10),
-                word_id: k,
-            };
-            if heap.len() < top_k {
-                heap.push(node);
-            } else if let Some(mut worst) = heap.peek_mut()
-                && node < *worst
-            {
-                *worst = node;
-            }
-        }
-
-        let mut res = Vec::with_capacity(heap.len());
-        while let Some(w) = heap.pop() {
-            let (word, hint) = unique_words[w.word_id];
-            res.push(Keyword {
-                keyword: word.to_string(),
-                weight: w.rank.into_inner(),
-                tag: String::from(jieba.resolve_tag(word, hint, false)),
-            });
-        }
-
-        res.reverse();
-        res
+        collect_top_k_heap(jieba, &ranking_vector, unique_words, top_k)
     }
 }
 
@@ -741,7 +637,7 @@ mod tests {
     fn test_extract_keywords_large_spilled_graph() {
         let jieba = Jieba::new();
         let extractor = TextRank::default();
-        // >128 distinct keywords and >512 total tokens to cover both dense & sparse spill paths.
+        // >32 distinct keywords -> exercises word-count spill into `finish_large`.
         let weicheng = include_str!("../../../examples/weicheng/src/weicheng.txt");
         let excerpt: String = weicheng.lines().take(25).collect::<Vec<_>>().join("\n");
 
@@ -760,16 +656,7 @@ mod tests {
         assert_eq!(top10_pos.len(), 10);
         assert!(top10_pos.iter().all(|k| matches!(k.tag.as_str(), "n" | "nr")));
 
-        // Medium graph (32 < unique <= 64, tokens <= 256) -> exercises SMALL_SCRATCH path.
-        let medium = weicheng.lines().nth(4).unwrap();
-        let med_kw = extractor.extract_keywords(&jieba, medium, 200, vec![]);
-        assert!(
-            med_kw.len() > 32 && med_kw.len() <= 64,
-            "expected 33..=64 unique keywords, got {}",
-            med_kw.len()
-        );
-
-        // Many tokens (> 512) with few unique words (< 128) -> exercises token-count spill path.
+        // Many tokens (> 256) with few unique words (<= 32) -> exercises token-count spill path.
         let repeated = "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。".repeat(45);
         let rep_kw = extractor.extract_keywords(&jieba, &repeated, 5, vec![]);
         assert!(!rep_kw.is_empty());

@@ -196,6 +196,42 @@ pub(crate) enum FastBlock<'t> {
     Unmatched(&'t str),
 }
 
+/// Scan from `pos` to the end of an unmatched run (returning the new byte offset).
+#[inline(always)]
+unsafe fn scan_unmatched<const INCLUDE_ASCII: bool>(bytes: &[u8], mut end: usize) -> usize {
+    let len = bytes.len();
+    while end < len {
+        let (m, clen) = unsafe { is_matched_at::<INCLUDE_ASCII>(bytes, end) };
+        if m {
+            break;
+        }
+        end += clen;
+    }
+    end
+}
+
+/// Scalar decoder for 3-byte main-block CJK (`U+4E00..=U+9FFF`) into `dst`,
+/// stopping at `max_end` or at the first non-main-block byte.
+/// Returns `(new_pos, chars_written, stopped_on_non_main)`.
+#[inline(always)]
+unsafe fn decode_cjk_main_scalar(bytes: &[u8], mut pos: usize, max_end: usize, dst: *mut u16) -> (usize, usize, bool) {
+    let mut written = 0usize;
+    while pos + 3 <= max_end {
+        let b0 = unsafe { *bytes.get_unchecked(pos) };
+        let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+        if (0xE5..=0xE9).contains(&b0) || (b0 == 0xE4 && b1 >= 0xB8) {
+            let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+            let cp = (((b0 & 0x0F) as u16) << 12) | (((b1 & 0x3F) as u16) << 6) | ((b2 & 0x3F) as u16);
+            unsafe { *dst.add(written) = cp };
+            written += 1;
+            pos += 3;
+            continue;
+        }
+        return (pos, written, true);
+    }
+    (pos, written, false)
+}
+
 impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
     #[inline(always)]
     pub(crate) fn new(text: &'t str) -> Self {
@@ -221,14 +257,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
 
         let (first_matched, first_len) = unsafe { is_matched_at::<INCLUDE_ASCII>(bytes, start) };
         if !first_matched {
-            let mut end = start + first_len;
-            while end < len {
-                let (m, clen) = unsafe { is_matched_at::<INCLUDE_ASCII>(bytes, end) };
-                if m {
-                    break;
-                }
-                end += clen;
-            }
+            let end = unsafe { scan_unmatched::<INCLUDE_ASCII>(bytes, start + first_len) };
             self.pos = end;
             return Some(FastBlock::Unmatched(&self.text[start..end]));
         }
@@ -267,7 +296,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
         }
 
         // Scalar tail for 3-byte CJK main characters with hoisted capacity bound.
-        'scalar: loop {
+        loop {
             let cap = buf.chars_u16.capacity();
             let avail = cap - written;
             if avail == 0 {
@@ -276,32 +305,11 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
                 continue;
             }
             let max_end = (pos + avail * 3).min(len);
-            let dst = buf.chars_u16.as_mut_ptr();
-            while pos + 3 <= max_end {
-                let b0 = unsafe { *bytes.get_unchecked(pos) };
-                if (0xE5..=0xE9).contains(&b0) {
-                    let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
-                    let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
-                    let cp = (((b0 & 0x0F) as u16) << 12) | (((b1 & 0x3F) as u16) << 6) | ((b2 & 0x3F) as u16);
-                    unsafe { *dst.add(written) = cp };
-                    written += 1;
-                    pos += 3;
-                    continue;
-                }
-                if b0 == 0xE4 {
-                    let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
-                    if b1 >= 0xB8 {
-                        let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
-                        let cp = (((b0 & 0x0F) as u16) << 12) | (((b1 & 0x3F) as u16) << 6) | ((b2 & 0x3F) as u16);
-                        unsafe { *dst.add(written) = cp };
-                        written += 1;
-                        pos += 3;
-                        continue;
-                    }
-                }
-                break 'scalar;
-            }
-            if pos + 3 > len {
+            let dst = unsafe { buf.chars_u16.as_mut_ptr().add(written) };
+            let (new_pos, c_adv, stopped) = unsafe { decode_cjk_main_scalar(bytes, pos, max_end, dst) };
+            pos = new_pos;
+            written += c_adv;
+            if stopped || pos + 3 > len {
                 break;
             }
         }
@@ -423,14 +431,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
 
         let (first_matched, first_len) = unsafe { is_matched_at::<INCLUDE_ASCII>(bytes, start) };
         if !first_matched {
-            let mut end = start + first_len;
-            while end < len {
-                let (m, clen) = unsafe { is_matched_at::<INCLUDE_ASCII>(bytes, end) };
-                if m {
-                    break;
-                }
-                end += clen;
-            }
+            let end = unsafe { scan_unmatched::<INCLUDE_ASCII>(bytes, start + first_len) };
             self.pos = end;
             return Ok(Some((FastBlock::Unmatched(&self.text[start..end]), 0)));
         }
@@ -447,30 +448,9 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             written += c_adv;
         }
 
-        while pos + 3 <= len {
-            let b0 = unsafe { *bytes.get_unchecked(pos) };
-            if (0xE5..=0xE9).contains(&b0) {
-                let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
-                let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
-                let cp = (((b0 & 0x0F) as u16) << 12) | (((b1 & 0x3F) as u16) << 6) | ((b2 & 0x3F) as u16);
-                unsafe { *dst.add(written) = cp };
-                written += 1;
-                pos += 3;
-                continue;
-            }
-            if b0 == 0xE4 {
-                let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
-                if b1 >= 0xB8 {
-                    let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
-                    let cp = (((b0 & 0x0F) as u16) << 12) | (((b1 & 0x3F) as u16) << 6) | ((b2 & 0x3F) as u16);
-                    unsafe { *dst.add(written) = cp };
-                    written += 1;
-                    pos += 3;
-                    continue;
-                }
-            }
-            break;
-        }
+        let (new_pos, c_adv, _) = unsafe { decode_cjk_main_scalar(bytes, pos, len, dst.add(written)) };
+        pos = new_pos;
+        written += c_adv;
 
         if pos >= len {
             self.pos = pos;
