@@ -348,7 +348,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
 
         if (first_ch as u32) >= 0x1_0000 {
             buf.chars_full.clear();
-            buf.chars_full.reserve(buf.chars_u16.len() + (len - pos));
+            buf.chars_full.reserve(buf.chars_u16.len() + (len - pos).min(4096));
             for (i, &cp) in buf.chars_u16.iter().enumerate() {
                 let c = unsafe { char::from_u32_unchecked(cp as u32) };
                 buf.chars_full.push(((i * 3) as u32, c));
@@ -369,7 +369,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
 
         let already = buf.chars_u16.len();
         buf.offsets.clear();
-        buf.offsets.reserve(already + (len - pos));
+        buf.offsets.reserve(already + (len - pos).min(4096));
         for i in 0..already {
             buf.offsets.push((i * 3) as u32);
         }
@@ -385,7 +385,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             }
             if (c as u32) >= 0x1_0000 {
                 buf.chars_full.clear();
-                buf.chars_full.reserve(buf.chars_u16.len() + (len - pos));
+                buf.chars_full.reserve(buf.chars_u16.len() + (len - pos).min(4096));
                 for (&o, &cp) in buf.offsets.iter().zip(&buf.chars_u16) {
                     let ch = unsafe { char::from_u32_unchecked(cp as u32) };
                     buf.chars_full.push((o, ch));
@@ -419,8 +419,8 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
     #[inline(always)]
     pub(crate) fn next_block_stack(
         &mut self,
-        chars_u16: &mut [u16],
-        offsets: &mut [u32],
+        chars_u16: &mut [std::mem::MaybeUninit<u16>],
+        offsets: &mut [std::mem::MaybeUninit<u32>],
     ) -> Result<Option<(FastBlock<'t>, usize)>, ()> {
         let bytes = self.text.as_bytes();
         let len = bytes.len();
@@ -438,7 +438,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
 
         let mut pos = start;
         let mut written = 0usize;
-        let dst = chars_u16.as_mut_ptr();
+        let dst = chars_u16.as_mut_ptr() as *mut u16;
 
         if let Some(min_bytes) = simd::CJK_DECODE_MIN_BYTES
             && len - pos >= min_bytes
@@ -475,11 +475,11 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
         }
 
         for i in 0..written {
-            unsafe { *offsets.get_unchecked_mut(i) = (i * 3) as u32 };
+            unsafe { offsets.get_unchecked_mut(i).write((i * 3) as u32) };
         }
         let mut has_ascii = ch.is_ascii();
         unsafe {
-            *offsets.get_unchecked_mut(written) = (pos - start) as u32;
+            offsets.get_unchecked_mut(written).write((pos - start) as u32);
             *dst.add(written) = ch as u16;
         }
         written += 1;
@@ -496,7 +496,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             }
             has_ascii |= c2.is_ascii();
             unsafe {
-                *offsets.get_unchecked_mut(written) = (pos - start) as u32;
+                offsets.get_unchecked_mut(written).write((pos - start) as u32);
                 *dst.add(written) = c2 as u16;
             }
             written += 1;

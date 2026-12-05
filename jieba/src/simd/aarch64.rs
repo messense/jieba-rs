@@ -1,8 +1,9 @@
 //! ARM64 NEON SIMD backend.
 
 use std::arch::aarch64::*;
+use std::mem::MaybeUninit;
 
-use crate::hmm::{EMIT_TABLE, HMM_HAN_MIN_U16, HmmParams, State};
+use crate::hmm::{BuiltinHmm, EMIT_TABLE, HMM_HAN_MIN_U16, INITIAL_PROBS, State, TRANS_PROBS};
 
 pub(crate) const CJK_DECODE_MIN_BYTES: Option<usize> = Some(24);
 
@@ -59,12 +60,12 @@ pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], mut pos: usize, dst: *mut u16
 
 /// NEON 4-wide `float32x4_t` Viterbi forward pass.
 #[inline(always)]
-pub(crate) fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_bits: &mut [u8]) -> State {
-    let init = params.initial_probs();
-    let trans = params.trans_probs();
+pub(crate) fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+    let init = INITIAL_PROBS;
+    let trans = TRANS_PROBS;
     let trans0: [f32; 4] = [trans[1][0], trans[0][1], trans[0][2], trans[1][3]];
     let trans1: [f32; 4] = [trans[3][0], trans[2][1], trans[2][2], trans[3][3]];
-    let em0 = params.emit_probs_u16(unsafe { *chars.get_unchecked(0) });
+    let em0 = BuiltinHmm::emit_probs_u16(unsafe { *chars.get_unchecked(0) });
 
     unsafe {
         let v_trans0 = vld1q_f32(trans0.as_ptr());
@@ -77,28 +78,22 @@ pub(crate) fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_
         // v_y0 = [v1, v0, v0, v1] = [E, B, B, E]
         // v_y1 = [v3, v2, v2, v3] = [S, M, M, S]
         for t in 1..chars.len() {
+            let ch = *chars.get_unchecked(t);
+            let off = ch.wrapping_sub(HMM_HAN_MIN_U16) as usize;
+            debug_assert!(off < EMIT_TABLE.0.len());
+            let em = vld1q_f32(EMIT_TABLE.0.as_ptr().add(off) as *const f32);
+
             let rev = vrev64q_f32(v);
             let v_y0 = vcombine_f32(vget_low_f32(rev), vget_low_f32(v));
             let v_y1 = vcombine_f32(vget_high_f32(rev), vget_high_f32(v));
 
-            let p0 = vaddq_f32(v_y0, v_trans0);
-            let p1 = vaddq_f32(v_y1, v_trans1);
+            let p0 = vaddq_f32(vaddq_f32(v_y0, v_trans0), em);
+            let p1 = vaddq_f32(vaddq_f32(v_y1, v_trans1), em);
             let gt = vcgtq_f32(p0, p1);
-            let best = vbslq_f32(gt, p0, p1);
-
-            if P::IS_BUILTIN {
-                let ch = *chars.get_unchecked(t);
-                let off = ch.wrapping_sub(HMM_HAN_MIN_U16) as usize;
-                debug_assert!(off < EMIT_TABLE.0.len());
-                let em_ptr = EMIT_TABLE.0.as_ptr().add(off) as *const f32;
-                v = vaddq_f32(best, vld1q_f32(em_ptr));
-            } else {
-                let em = params.emit_probs_u16(*chars.get_unchecked(t));
-                v = vaddq_f32(best, vld1q_f32(em.as_ptr()));
-            }
+            v = vbslq_f32(gt, p0, p1);
 
             let mask = vaddvq_u32(vandq_u32(gt, v_bits)) as u8;
-            *prev_bits.get_unchecked_mut(t) = mask;
+            prev_bits.get_unchecked_mut(t).write(mask);
         }
 
         let v_end = vgetq_lane_f32::<1>(v);

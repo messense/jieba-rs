@@ -291,21 +291,13 @@ impl KeywordExtract for TextRank {
         let mut small_slots = [EMPTY_SLOT; SMALL_SLOTS];
         let mut small_seen_uninit: [MaybeUninit<(&str, u64, u8)>; SMALL_MAX_WORDS] =
             [const { MaybeUninit::uninit() }; SMALL_MAX_WORDS];
-        let small_seen = unsafe {
-            std::slice::from_raw_parts_mut(small_seen_uninit.as_mut_ptr() as *mut (&str, u64, u8), SMALL_MAX_WORDS)
-        };
         let mut small_seen_len = 0usize;
 
         let mut small_unique_uninit: [MaybeUninit<(&str, i32)>; SMALL_MAX_WORDS] =
             [const { MaybeUninit::uninit() }; SMALL_MAX_WORDS];
-        let small_unique = unsafe {
-            std::slice::from_raw_parts_mut(small_unique_uninit.as_mut_ptr() as *mut (&str, i32), SMALL_MAX_WORDS)
-        };
         let mut small_unique_len = 0usize;
 
         let mut small_cands_uninit = [MaybeUninit::<u8>::uninit(); SMALL_MAX_TOKENS];
-        let small_cands =
-            unsafe { std::slice::from_raw_parts_mut(small_cands_uninit.as_mut_ptr() as *mut u8, SMALL_MAX_TOKENS) };
         let mut small_cands_len = 0usize;
 
         let mut spilled: Option<Spilled<'_>> = None;
@@ -337,7 +329,8 @@ impl KeywordExtract for TextRank {
                     if si == EMPTY_SLOT {
                         break;
                     }
-                    let e = small_seen[si as usize];
+                    // SAFETY: `small_slots` only stores indices `< small_seen_len` already written.
+                    let e = unsafe { small_seen_uninit[si as usize].assume_init_read() };
                     if e.1 == h && e.0 == w {
                         found_id = Some(e.2);
                         break;
@@ -349,23 +342,28 @@ impl KeywordExtract for TextRank {
                 } else if small_seen_len < SMALL_MAX_WORDS && small_cands_len < SMALL_MAX_TOKENS {
                     let assigned = if allowed(w, hint) {
                         let uid = small_unique_len as u8;
-                        small_unique[small_unique_len] = (w, hint);
+                        small_unique_uninit[small_unique_len].write((w, hint));
                         small_unique_len += 1;
                         uid
                     } else {
                         REJECTED_ID
                     };
                     small_slots[slot] = small_seen_len as u8;
-                    small_seen[small_seen_len] = (w, h, assigned);
+                    small_seen_uninit[small_seen_len].write((w, h, assigned));
                     small_seen_len += 1;
                     assigned
                 } else {
-                    let mut sp = spill_textrank(
-                        &small_seen[..small_seen_len],
-                        &small_unique[..small_unique_len],
-                        &small_cands[..small_cands_len],
-                        sentence.len(),
-                    );
+                    // SAFETY: prefixes `0..small_*_len` are fully initialized.
+                    let seen_slice = unsafe {
+                        std::slice::from_raw_parts(small_seen_uninit.as_ptr() as *const (&str, u64, u8), small_seen_len)
+                    };
+                    let unique_slice = unsafe {
+                        std::slice::from_raw_parts(small_unique_uninit.as_ptr() as *const (&str, i32), small_unique_len)
+                    };
+                    let cands_slice = unsafe {
+                        std::slice::from_raw_parts(small_cands_uninit.as_ptr() as *const u8, small_cands_len)
+                    };
+                    let mut sp = spill_textrank(seen_slice, unique_slice, cands_slice, sentence.len());
                     let next_id = sp.unique_words.len();
                     let cur_id = allowed(w, hint).then(|| {
                         sp.unique_words.push((w, hint));
@@ -381,15 +379,19 @@ impl KeywordExtract for TextRank {
             };
 
             if small_cands_len < SMALL_MAX_TOKENS {
-                small_cands[small_cands_len] = id_byte;
+                small_cands_uninit[small_cands_len].write(id_byte);
                 small_cands_len += 1;
             } else {
-                let mut sp = spill_textrank(
-                    &small_seen[..small_seen_len],
-                    &small_unique[..small_unique_len],
-                    &small_cands[..small_cands_len],
-                    sentence.len(),
-                );
+                // SAFETY: prefixes `0..small_*_len` are fully initialized.
+                let seen_slice = unsafe {
+                    std::slice::from_raw_parts(small_seen_uninit.as_ptr() as *const (&str, u64, u8), small_seen_len)
+                };
+                let unique_slice = unsafe {
+                    std::slice::from_raw_parts(small_unique_uninit.as_ptr() as *const (&str, i32), small_unique_len)
+                };
+                let cands_slice =
+                    unsafe { std::slice::from_raw_parts(small_cands_uninit.as_ptr() as *const u8, small_cands_len) };
+                let mut sp = spill_textrank(seen_slice, unique_slice, cands_slice, sentence.len());
                 sp.candidate_ids.push(if id_byte >= REJECTED_ID {
                     None
                 } else {
@@ -408,17 +410,20 @@ impl KeywordExtract for TextRank {
             return Vec::new();
         }
 
+        // SAFETY: `small_unique_uninit[..n]` and `small_cands_uninit[..small_cands_len]` are initialized.
+        let small_unique = unsafe { std::slice::from_raw_parts(small_unique_uninit.as_ptr() as *const (&str, i32), n) };
+        let small_cands =
+            unsafe { std::slice::from_raw_parts(small_cands_uninit.as_ptr() as *const u8, small_cands_len) };
+
         // Stack-allocated CSR Gauss-Seidel PageRank for `n <= 32` (zero heap/TLS overhead).
         let mut ranking = [0.0f64; SMALL_MAX_WORDS];
         let default_w = 1.0 / (n as f64);
         ranking[..n].fill(default_w);
 
         let mut adj_uninit = [MaybeUninit::<u16>::uninit(); SMALL_MAX_WORDS * SMALL_MAX_WORDS];
-        let adj = unsafe {
-            let s = std::slice::from_raw_parts_mut(adj_uninit.as_mut_ptr() as *mut u16, n * n);
-            s.fill(0);
-            s
-        };
+        adj_uninit[..n * n].fill(MaybeUninit::new(0));
+        // SAFETY: `adj_uninit[..n * n]` was initialized to 0 above.
+        let adj = unsafe { std::slice::from_raw_parts_mut(adj_uninit.as_mut_ptr() as *mut u16, n * n) };
         let mut row_mask = [0u32; SMALL_MAX_WORDS];
         let mut outflow = [0u32; SMALL_MAX_WORDS];
 
@@ -458,12 +463,6 @@ impl KeywordExtract for TextRank {
 
         let mut dst_uninit = [MaybeUninit::<u8>::uninit(); SMALL_MAX_WORDS * SMALL_MAX_WORDS];
         let mut share_uninit = [MaybeUninit::<f64>::uninit(); SMALL_MAX_WORDS * SMALL_MAX_WORDS];
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(dst_uninit.as_mut_ptr() as *mut u8, SMALL_MAX_WORDS * SMALL_MAX_WORDS)
-        };
-        let share = unsafe {
-            std::slice::from_raw_parts_mut(share_uninit.as_mut_ptr() as *mut f64, SMALL_MAX_WORDS * SMALL_MAX_WORDS)
-        };
         let mut offsets = [0u16; SMALL_MAX_WORDS + 1];
         let mut m = 0usize;
         for i in 0..n {
@@ -475,13 +474,16 @@ impl KeywordExtract for TextRank {
                 bits &= bits - 1;
                 let w = unsafe { *adj.get_unchecked(row + j) };
                 unsafe {
-                    *dst.get_unchecked_mut(m) = j as u8;
-                    *share.get_unchecked_mut(m) = (w as f64) * scale[j];
+                    dst_uninit.get_unchecked_mut(m).write(j as u8);
+                    share_uninit.get_unchecked_mut(m).write((w as f64) * scale[j]);
                 }
                 m += 1;
             }
         }
         offsets[n] = m as u16;
+        // SAFETY: `dst_uninit[..m]` and `share_uninit[..m]` were fully initialized above.
+        let dst = unsafe { std::slice::from_raw_parts(dst_uninit.as_ptr() as *const u8, m) };
+        let share = unsafe { std::slice::from_raw_parts(share_uninit.as_ptr() as *const f64, m) };
 
         for _ in 0..20 {
             for i in 0..n {

@@ -1,8 +1,9 @@
 //! WebAssembly SIMD128 backend (`-C target-feature=+simd128`).
 
 use std::arch::wasm32::*;
+use std::mem::MaybeUninit;
 
-use crate::hmm::{EMIT_TABLE, HMM_HAN_MIN_U16, HmmParams, State};
+use crate::hmm::{BuiltinHmm, EMIT_TABLE, HMM_HAN_MIN_U16, INITIAL_PROBS, State, TRANS_PROBS};
 
 pub(crate) const CJK_DECODE_MIN_BYTES: Option<usize> = Some(16);
 
@@ -60,12 +61,12 @@ pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], mut pos: usize, dst: *mut u16
 
 /// WASM SIMD128 4-wide `f32x4` Viterbi forward pass.
 #[inline(always)]
-pub(crate) fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_bits: &mut [u8]) -> State {
-    let init = params.initial_probs();
-    let trans = params.trans_probs();
+pub(crate) fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+    let init = INITIAL_PROBS;
+    let trans = TRANS_PROBS;
     let trans0: [f32; 4] = [trans[1][0], trans[0][1], trans[0][2], trans[1][3]];
     let trans1: [f32; 4] = [trans[3][0], trans[2][1], trans[2][2], trans[3][3]];
-    let em0 = params.emit_probs_u16(unsafe { *chars.get_unchecked(0) });
+    let em0 = BuiltinHmm::emit_probs_u16(unsafe { *chars.get_unchecked(0) });
 
     unsafe {
         let v_trans0 = v128_load(trans0.as_ptr() as *const v128);
@@ -76,26 +77,20 @@ pub(crate) fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_
         );
 
         for t in 1..chars.len() {
+            let ch = *chars.get_unchecked(t);
+            let off = ch.wrapping_sub(HMM_HAN_MIN_U16) as usize;
+            debug_assert!(off < EMIT_TABLE.0.len());
+            let em = v128_load(EMIT_TABLE.0.as_ptr().add(off) as *const v128);
+
             let v_y0 = i32x4_shuffle::<1, 0, 0, 1>(v, v);
             let v_y1 = i32x4_shuffle::<3, 2, 2, 3>(v, v);
 
-            let p0 = f32x4_add(v_y0, v_trans0);
-            let p1 = f32x4_add(v_y1, v_trans1);
+            let p0 = f32x4_add(f32x4_add(v_y0, v_trans0), em);
+            let p1 = f32x4_add(f32x4_add(v_y1, v_trans1), em);
             let gt = f32x4_gt(p0, p1);
-            let best = v128_bitselect(p0, p1, gt);
+            v = v128_bitselect(p0, p1, gt);
             let mask = i32x4_bitmask(gt);
-            *prev_bits.get_unchecked_mut(t) = mask;
-
-            if P::IS_BUILTIN {
-                let ch = *chars.get_unchecked(t);
-                let off = ch.wrapping_sub(HMM_HAN_MIN_U16) as usize;
-                debug_assert!(off < EMIT_TABLE.0.len());
-                let em_ptr = EMIT_TABLE.0.as_ptr().add(off) as *const v128;
-                v = f32x4_add(best, v128_load(em_ptr));
-            } else {
-                let em = params.emit_probs_u16(*chars.get_unchecked(t));
-                v = f32x4_add(best, v128_load(em.as_ptr() as *const v128));
-            }
+            prev_bits.get_unchecked_mut(t).write(mask);
         }
 
         if f32x4_extract_lane::<1>(v) > f32x4_extract_lane::<3>(v) {

@@ -8,7 +8,7 @@
 //!    - `pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], pos: usize, dst: *mut u16) -> (usize, usize)` —
 //!      decodes runs of 3-byte main-block CJK (`U+4E00..=U+9FFF`) from
 //!      `bytes[pos..]` into `dst`, returning `(bytes_consumed, chars_written)`.
-//!    - `pub(crate) fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_bits: &mut [u8]) -> State` —
+//!    - `pub(crate) fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State` —
 //!      4-state HMM Viterbi forward pass writing 4-bit predecessor masks into
 //!      `prev_bits[1..chars.len()]` and returning the best final state.
 //! 2. Wire the new module in the `#[cfg]` dispatch block below.
@@ -42,8 +42,10 @@ pub(crate) use active::{CJK_DECODE_MIN_BYTES, decode_cjk_main, viterbi_forward_u
 
 #[cfg(test)]
 mod tests {
+    use std::mem::MaybeUninit;
+
     use super::*;
-    use crate::hmm::{BuiltinHmm, State};
+    use crate::hmm::State;
 
     #[test]
     fn test_simd_cjk_decode_matches_scalar() {
@@ -81,17 +83,20 @@ mod tests {
             "小明硕士毕业于中国科学院计算所",
             "我是拖拉机学院手扶拖拉机专业的",
             "龘龘龘龘龘",
+            "一一一龘",
             "他来到了网易杭研大厦",
         ];
 
         for text in cases {
             let chars: Vec<u16> = text.chars().map(|c| c as u16).collect();
-            let mut simd_bits = vec![0u8; chars.len()];
-            let mut scalar_bits = vec![0u8; chars.len()];
-            let simd_end: State = viterbi_forward_u16(&chars, &BuiltinHmm, &mut simd_bits);
-            let scalar_end: State = scalar::viterbi_forward_u16(&chars, &BuiltinHmm, &mut scalar_bits);
+            let mut simd_bits = vec![MaybeUninit::new(0u8); chars.len()];
+            let mut scalar_bits = vec![MaybeUninit::new(0u8); chars.len()];
+            let simd_end: State = viterbi_forward_u16(&chars, &mut simd_bits);
+            let scalar_end: State = scalar::viterbi_forward_u16(&chars, &mut scalar_bits);
             assert_eq!(simd_end, scalar_end, "terminal state mismatch for {text}");
-            assert_eq!(simd_bits, scalar_bits, "backpointer bits mismatch for {text}");
+            let simd_init: Vec<u8> = simd_bits.iter().map(|b| unsafe { b.assume_init() }).collect();
+            let scalar_init: Vec<u8> = scalar_bits.iter().map(|b| unsafe { b.assume_init() }).collect();
+            assert_eq!(simd_init, scalar_init, "backpointer bits mismatch for {text}");
         }
     }
 }

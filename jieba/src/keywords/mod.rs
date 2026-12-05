@@ -73,6 +73,14 @@ impl Default for KeywordExtractConfig {
     }
 }
 
+/// Fast byte check for whether a valid UTF-8 slice begins with a main-block
+/// CJK Unified Ideograph (`U+4E00..=U+9FFF`), which is guaranteed case-invariant
+/// under Unicode lowercasing and can never lowercase to an ASCII stop word.
+#[inline(always)]
+fn starts_with_cjk_main(bytes: &[u8]) -> bool {
+    matches!(bytes.first(), Some(0xE5..=0xE9)) || (bytes.len() >= 2 && bytes[0] == 0xE4 && bytes[1] >= 0xB8)
+}
+
 impl KeywordExtractConfig {
     /// Creates a new [`KeywordExtractConfigBuilder`] with default values.
     pub fn builder() -> KeywordExtractConfigBuilder {
@@ -110,7 +118,7 @@ impl KeywordExtractConfig {
         if char_len < self.min_keyword_length {
             return false;
         }
-        if self.all_stop_words_ascii && !s.is_empty() && s.as_bytes()[0] >= 0x80 {
+        if self.all_stop_words_ascii && starts_with_cjk_main(s.as_bytes()) {
             return true;
         }
         self.is_keyword_checked_len(s)
@@ -141,18 +149,17 @@ impl KeywordExtractConfig {
             return !self.stop_words_lookup.contains(&s.to_ascii_lowercase());
         }
 
-        if self.all_stop_words_ascii {
-            return true;
-        }
-
-        let has_uppercase = s.chars().any(|ch| {
+        let changes_under_lowercase = s.chars().any(|ch| {
             if ch.is_ascii() {
                 ch.is_ascii_uppercase()
+            } else if crate::is_cjk_main(ch) {
+                false
             } else {
-                !crate::is_cjk_main(ch) && ch.is_uppercase()
+                let mut lower = ch.to_lowercase();
+                lower.next() != Some(ch) || lower.next().is_some()
             }
         });
-        !has_uppercase || !self.stop_words_lookup.contains(&s.to_lowercase())
+        !changes_under_lowercase || !self.stop_words_lookup.contains(&s.to_lowercase())
     }
 }
 
@@ -341,5 +348,18 @@ mod tests {
             .set_stop_words(std::collections::BTreeSet::new())
             .build();
         assert!(empty_sw.is_keyword("the"));
+
+        // Non-ASCII characters that lowercase to ASCII (e.g. U+212A Kelvin sign 'K' -> 'k')
+        // must still be matched against ASCII-only stop-word sets on both entry points.
+        let kelvin_cfg = KeywordExtractConfig::builder()
+            .min_keyword_length(1)
+            .add_stop_word("k")
+            .add_stop_word("ok")
+            .build();
+        assert!(!kelvin_cfg.is_keyword("\u{212A}"));
+        assert!(!kelvin_cfg.is_keyword_with_len("\u{212A}", 1));
+        assert!(!kelvin_cfg.is_keyword("o\u{212A}"));
+        assert!(!kelvin_cfg.is_keyword_with_len("o\u{212A}", 2));
+        assert!(kelvin_cfg.is_keyword_with_len("中国", 2));
     }
 }
