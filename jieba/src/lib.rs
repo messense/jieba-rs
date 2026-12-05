@@ -3406,11 +3406,74 @@ mod tests {
             "小明硕士毕业于中国科学院计算所后在日本京都大学深造",
             "他来到了网易杭研大厦",
             "我来到北京清华大学",
+            "iPhone15和网易杭研大厦一起发布",
+            "网易杭研大厦𠀀测试",
         ];
         for sentence in sentences {
             let builtin_words = jieba_builtin.cut(sentence, true);
             let custom_words = jieba_custom.cut(sentence, true);
             assert_eq!(custom_words, builtin_words, "mismatch for: {sentence}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_static_vs_dynamic_equivalence_edge_cases() {
+        let static_jieba = Jieba::new();
+        let mut dyn_jieba = Jieba::new();
+        // Force copy-on-write to DynamicDict without affecting any words in the test texts.
+        dyn_jieba.add_word("__dummy_cow_trigger__", Some(1), Some("x"));
+
+        // Short (<= 256 B) and long (> 256 B) texts covering:
+        // - pure CJK, mixed ASCII+CJK (connectors), non-CJK BMP (〇, α, Ａ),
+        //   non-BMP CJK Ext B (𠀀, 𦡦) and emoji (😀), and depth-3+ fanout > 8.
+        let short_cases = [
+            "中华人民共和国〇αＡ测试，当上CEO，iPhone-15 Pro。",
+            "abc中华人民共和国拖拉机学院def，䶴中华人民共和国拖拉机学院。",
+            "𠀀中华人民共和国𦡦拖拉机学院😀网易杭研大厦abc123𠀀",
+            "小明硕士毕业于中国科学院计算所，中国人民共和国人民日报社。",
+            "abc123𠀀def456，未登录词测试𠀀尾字",
+            "单字𠀀",
+        ];
+        let long_mixed = short_cases.join("；").repeat(4); // > 256 bytes, hits TLS paths
+        let long_pure_cjk = "小明硕士毕业于中国科学院计算所，中华人民共和国拖拉机学院。".repeat(6);
+
+        let all_cases: Vec<&str> = short_cases
+            .iter()
+            .copied()
+            .chain([long_mixed.as_str(), long_pure_cjk.as_str()])
+            .collect();
+
+        for text in &all_cases {
+            for hmm in [false, true] {
+                assert_eq!(static_jieba.cut(text, hmm), dyn_jieba.cut(text, hmm), "cut hmm={hmm}");
+                assert_eq!(
+                    static_jieba.cut_for_search(text, hmm),
+                    dyn_jieba.cut_for_search(text, hmm),
+                    "cut_for_search hmm={hmm}"
+                );
+                assert_eq!(static_jieba.tag(text, hmm), dyn_jieba.tag(text, hmm), "tag hmm={hmm}");
+            }
+            assert_eq!(static_jieba.cut_all(text), dyn_jieba.cut_all(text), "cut_all");
+        }
+
+        // Exercise empty-dict HMM fast paths: short stack, long TLS, non-BMP, and >64-char Han run.
+        let empty = Jieba::empty();
+        let long_han_run = "小明硕士毕业于中国科学院计算所".repeat(6); // 90 contiguous Han chars (> STACK_MAX=64)
+        for text in [
+            "我是拖拉机学院手扶拖拉机专业的。",
+            "当上CEO，iPhone-15和网易杭研大厦",
+            "单",
+            "网易杭研大厦𠀀测试",
+            long_mixed.as_str(),
+            long_pure_cjk.as_str(),
+            long_han_run.as_str(),
+        ] {
+            let toks = empty.cut(text, true);
+            let joined: String = toks.iter().map(|t| t.word).collect();
+            assert_eq!(joined, text);
+            let search = empty.cut_for_search(text, true);
+            assert!(!search.is_empty());
         }
     }
 }

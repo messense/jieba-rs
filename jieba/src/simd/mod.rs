@@ -68,6 +68,10 @@ mod tests {
             assert_eq!(b_adv, c_adv * 3, "text={text}");
             assert!(c_adv <= expected.len(), "text={text}");
             assert_eq!(&out[..c_adv], &expected[..c_adv], "text={text}");
+            assert_eq!(
+                unsafe { scalar::decode_cjk_main(text.as_bytes(), 0, out.as_mut_ptr()) },
+                (0, 0)
+            );
         }
     }
 

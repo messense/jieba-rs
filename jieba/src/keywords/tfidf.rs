@@ -32,53 +32,6 @@ impl PartialOrd for HeapNode<'_> {
     }
 }
 
-/// Fast inline byte-slice equality for short Chinese/ASCII words (avoids PLT `memcmp` call).
-#[inline(always)]
-fn bytes_eq_inline(a: &[u8], b: &[u8]) -> bool {
-    let len = a.len();
-    if len != b.len() {
-        return false;
-    }
-    let pa = a.as_ptr();
-    let pb = b.as_ptr();
-    unsafe {
-        if len == 6 {
-            let a0 = (pa as *const u32).read_unaligned();
-            let b0 = (pb as *const u32).read_unaligned();
-            let a1 = (pa.add(4) as *const u16).read_unaligned();
-            let b1 = (pb.add(4) as *const u16).read_unaligned();
-            return a0 == b0 && a1 == b1;
-        }
-        if len == 9 {
-            let a0 = (pa as *const u64).read_unaligned();
-            let b0 = (pb as *const u64).read_unaligned();
-            return a0 == b0 && *pa.add(8) == *pb.add(8);
-        }
-        if len >= 8 {
-            let mut i = 0;
-            while i + 8 <= len {
-                if (pa.add(i) as *const u64).read_unaligned() != (pb.add(i) as *const u64).read_unaligned() {
-                    return false;
-                }
-                i += 8;
-            }
-            return (pa.add(len - 8) as *const u64).read_unaligned()
-                == (pb.add(len - 8) as *const u64).read_unaligned();
-        }
-        if len >= 4 {
-            return (pa as *const u32).read_unaligned() == (pb as *const u32).read_unaligned()
-                && (pa.add(len - 4) as *const u32).read_unaligned()
-                    == (pb.add(len - 4) as *const u32).read_unaligned();
-        }
-        for i in 0..len {
-            if *pa.add(i) != *pb.add(i) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 #[inline(always)]
 fn hash_str(s: &str) -> u64 {
     let mut h = rustc_hash::FxBuildHasher.build_hasher();
@@ -666,7 +619,7 @@ impl KeywordExtract for TfIdf {
                     return;
                 }
                 let e = &mut small_entries[idx as usize];
-                if e.2 == h && bytes_eq_inline(e.0.as_bytes(), w.as_bytes()) {
+                if e.2 == h && e.0 == w {
                     e.1 += 1;
                     return;
                 }
@@ -798,5 +751,47 @@ mod tests {
                 assert!(pos.is_empty() || pos.iter().any(|p| p == tag));
             }
         }
+    }
+
+    #[test]
+    fn test_extract_keywords_large_spilled_and_long_words() {
+        let jieba = Jieba::new();
+        let extractor = TfIdf::default();
+        // >48 distinct keywords + >12-byte IDF words (e.g. 中华人民共和国, 社会主义现代化建设)
+        let doc = concat!(
+            "中华人民共和国成立以来，社会主义现代化建设取得了举世瞩目的伟大成就。",
+            "北京大学、清华大学、复旦大学、上海交通大学、浙江大学、南京大学、武汉大学、",
+            "中山大学、华中科技大学、哈尔滨工业大学、西安交通大学、北京航空航天大学、",
+            "中国科学院计算技术研究所、软件研究所、自动化研究所、物理研究所、化学研究所。",
+            "人工智能、机器学习、深度学习、自然语言处理、计算机视觉、语音识别、知识图谱、",
+            "大语言模型、分布式系统、操作系统、数据库管理、编译器优化、网络安全、密码学、",
+            "区块链技术、云计算平台、微服务架构、容器编排、边缘计算、量子计算、生物信息学、",
+            "新能源汽车、航空航天工程、高速铁路、海洋科学、环境保护、可再生能源、农业科技、",
+            "国际贸易、金融监管、宏观经济、货币政策、财政预算、企业管理、市场营销、供应链、",
+            "知识产权保护、法律法规、医疗健康、基础教育、文化遗产、体育竞赛、文学艺术、哲学历史。",
+            "中华人民共和国的人工智能和云计算平台发展迅速，超级长未登录词测试字符串超过十二字节。"
+        );
+
+        let top5 = extractor.extract_keywords(&jieba, doc, 5, vec![]);
+        assert_eq!(top5.len(), 5);
+        assert!(top5.windows(2).all(|w| w[0].weight >= w[1].weight));
+
+        let top20_pos = extractor.extract_keywords(
+            &jieba,
+            doc,
+            20,
+            vec!["n".to_string(), "ns".to_string(), "nt".to_string()],
+        );
+        assert_eq!(top20_pos.len(), 20);
+        assert!(top20_pos.iter().all(|k| matches!(k.tag.as_str(), "n" | "ns" | "nt")));
+
+        // Exercise custom IDF dictionary path (non-static fallback)
+        let mut custom = TfIdf::default();
+        let custom_dict = "人工智能 12.5\n云计算 11.2\n中华人民共和国 9.8\n";
+        custom
+            .load_dict(&mut io::BufReader::new(custom_dict.as_bytes()))
+            .unwrap();
+        let res = custom.extract_keywords(&jieba, doc, 5, vec![]);
+        assert_eq!(res.len(), 5);
     }
 }
