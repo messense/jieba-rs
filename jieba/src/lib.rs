@@ -1036,7 +1036,7 @@ impl Jieba {
 
     /// Segment a BMP block with explicit byte offsets using `StaticDict` into a pre-sized `route` slice.
     #[cfg(feature = "default-dict")]
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn cut_route_static_bmp_slice<'a, const HMM: bool>(
         &self,
@@ -1328,19 +1328,24 @@ impl Jieba {
         &self,
         sentence: &'a str,
         hmm: bool,
-        mut emit: impl FnMut(Token<'a>, i32, Option<BlockRef<'_>>),
+        #[cfg_attr(not(feature = "default-dict"), allow(unused_mut))] mut emit: impl FnMut(
+            Token<'a>,
+            i32,
+            Option<BlockRef<'_>>,
+        ),
     ) {
         const STACK_LIMIT: usize = 256;
         let base = sentence.as_ptr() as usize;
+        #[cfg_attr(not(feature = "default-dict"), allow(unused_mut))]
         let mut unicode_offset = 0;
 
         // Stack-allocated fast path for short inputs (<= 256 bytes): avoids TLS
         // `pthread_getspecific`, `RefCell`, `Vec` capacity checks, and `release_if_huge`.
         if sentence.len() <= STACK_LIMIT {
-            use std::mem::MaybeUninit;
             match &self.dict {
                 #[cfg(feature = "default-dict")]
                 Dict::Static(sd) => {
+                    use std::mem::MaybeUninit;
                     let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
                     let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
                     let mut route_uninit = [MaybeUninit::<StaticRouteEntry>::uninit(); STACK_LIMIT + 1];
@@ -1441,66 +1446,8 @@ impl Jieba {
                     }
                 }
                 Dict::Dynamic(dd) if dd.records.is_empty() && hmm => {
-                    let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
-                    let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
-                    let chars_buf =
-                        unsafe { std::slice::from_raw_parts_mut(chars_uninit.as_mut_ptr() as *mut u16, STACK_LIMIT) };
-                    let offsets_buf =
-                        unsafe { std::slice::from_raw_parts_mut(offsets_uninit.as_mut_ptr() as *mut u32, STACK_LIMIT) };
-                    let mut hmm_context = hmm::HmmContext::default();
-                    let mut splitter = FastSplitter::<true>::new(sentence);
-                    loop {
-                        match splitter.next_block_stack(chars_buf, offsets_buf) {
-                            Ok(None) => return,
-                            Err(()) => {
-                                let rest = &sentence[splitter.pos_bytes()..];
-                                self.cut_each_tls(rest, base, unicode_offset, hmm, emit);
-                                return;
-                            }
-                            Ok(Some((FastBlock::Matched(block, BlockKind::Pure3Byte), n))) => {
-                                let chars = &chars_buf[..n];
-                                let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
-                                    emit(
-                                        Self::make_token_incremental(word, base, &mut unicode_offset, count),
-                                        hint,
-                                        Some(BlockRef::Pure3Byte { chars, start }),
-                                    );
-                                };
-                                if n == 1 {
-                                    sink(block, NO_MATCH, 1, 0);
-                                } else {
-                                    self.hmm_cut_pure3(block, chars, 0, n, &mut sink, &mut hmm_context);
-                                }
-                            }
-                            Ok(Some((FastBlock::Matched(block, BlockKind::Bmp { has_ascii }), n))) => {
-                                let chars = &chars_buf[..n];
-                                let offsets = &offsets_buf[..n];
-                                let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
-                                    emit(
-                                        Self::make_token_incremental(word, base, &mut unicode_offset, count),
-                                        hint,
-                                        Some(BlockRef::Bmp {
-                                            chars,
-                                            offsets,
-                                            has_ascii,
-                                            start,
-                                        }),
-                                    );
-                                };
-                                if n == 1 {
-                                    sink(block, NO_MATCH, 1, 0);
-                                } else {
-                                    self.hmm_cut_bmp(block, chars, offsets, 0, n, &mut sink, &mut hmm_context);
-                                }
-                            }
-                            Ok(Some((FastBlock::Matched(_, BlockKind::NonBmp), _))) => unreachable!(),
-                            Ok(Some((FastBlock::Unmatched(block), _))) => {
-                                emit_unmatched(block, base, &mut unicode_offset, |token| {
-                                    emit(token, NO_MATCH, None);
-                                });
-                            }
-                        }
-                    }
+                    self.cut_each_empty_hmm_stack(sentence, base, emit);
+                    return;
                 }
                 _ => {}
             }
@@ -1509,6 +1456,78 @@ impl Jieba {
         self.cut_each_tls(sentence, base, unicode_offset, hmm, emit);
     }
 
+    #[inline(never)]
+    fn cut_each_empty_hmm_stack<'a>(
+        &self,
+        sentence: &'a str,
+        base: usize,
+        mut emit: impl FnMut(Token<'a>, i32, Option<BlockRef<'_>>),
+    ) {
+        use std::mem::MaybeUninit;
+        const STACK_LIMIT: usize = 256;
+        let mut unicode_offset = 0;
+        let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
+        let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
+        let chars_buf = unsafe { std::slice::from_raw_parts_mut(chars_uninit.as_mut_ptr() as *mut u16, STACK_LIMIT) };
+        let offsets_buf =
+            unsafe { std::slice::from_raw_parts_mut(offsets_uninit.as_mut_ptr() as *mut u32, STACK_LIMIT) };
+        let mut hmm_context = hmm::HmmContext::default();
+        let mut splitter = FastSplitter::<true>::new(sentence);
+        loop {
+            match splitter.next_block_stack(chars_buf, offsets_buf) {
+                Ok(None) => return,
+                Err(()) => {
+                    let rest = &sentence[splitter.pos_bytes()..];
+                    self.cut_each_tls(rest, base, unicode_offset, true, emit);
+                    return;
+                }
+                Ok(Some((FastBlock::Matched(block, BlockKind::Pure3Byte), n))) => {
+                    let chars = &chars_buf[..n];
+                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                        emit(
+                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                            hint,
+                            Some(BlockRef::Pure3Byte { chars, start }),
+                        );
+                    };
+                    if n == 1 {
+                        sink(block, NO_MATCH, 1, 0);
+                    } else {
+                        self.hmm_cut_pure3(block, chars, 0, n, &mut sink, &mut hmm_context);
+                    }
+                }
+                Ok(Some((FastBlock::Matched(block, BlockKind::Bmp { has_ascii }), n))) => {
+                    let chars = &chars_buf[..n];
+                    let offsets = &offsets_buf[..n];
+                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                        emit(
+                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                            hint,
+                            Some(BlockRef::Bmp {
+                                chars,
+                                offsets,
+                                has_ascii,
+                                start,
+                            }),
+                        );
+                    };
+                    if n == 1 {
+                        sink(block, NO_MATCH, 1, 0);
+                    } else {
+                        self.hmm_cut_bmp(block, chars, offsets, 0, n, &mut sink, &mut hmm_context);
+                    }
+                }
+                Ok(Some((FastBlock::Matched(_, BlockKind::NonBmp), _))) => unreachable!(),
+                Ok(Some((FastBlock::Unmatched(block), _))) => {
+                    emit_unmatched(block, base, &mut unicode_offset, |token| {
+                        emit(token, NO_MATCH, None);
+                    });
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
     fn cut_each_tls<'a>(
         &self,
         sentence: &'a str,
@@ -1883,6 +1902,7 @@ impl Jieba {
         }
     }
 
+    #[inline(never)]
     fn cut_all_tls<'a>(&self, sentence: &'a str, base: usize, mut unicode_offset: usize, tokens: &mut Vec<Token<'a>>) {
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
@@ -1982,217 +2002,224 @@ impl Jieba {
         });
     }
 
+    #[inline(never)]
+    fn emit_search_token<'a>(&self, token: Token<'a>, block_ref: BlockRef<'_>, new_words: &mut Vec<Token<'a>>) {
+        // Only scan for ASCII connectors when the block actually contains ASCII!
+        let maybe_ascii = match block_ref {
+            BlockRef::Pure3Byte { .. } => false,
+            BlockRef::Bmp { has_ascii, .. } => has_ascii,
+            BlockRef::NonBmp { .. } => true,
+        };
+        if maybe_ascii && token.word.as_bytes().iter().any(|&b| hmm::is_skip_connector(b)) {
+            let mut offset = 0;
+            for part in token.word.split(hmm::is_skip_connector_char) {
+                if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    let byte_start = token.byte_start + offset;
+                    new_words.push(Token {
+                        word: part,
+                        start: token.start + char_count(&token.word[..offset]),
+                        end: token.start + char_count(&token.word[..offset + part.len()]),
+                        byte_start,
+                        byte_end: byte_start + part.len(),
+                    });
+                }
+                offset += part.len() + 1;
+            }
+        }
+
+        let word = token.word;
+        let char_count = token.end - token.start;
+        if char_count <= 2 {
+            new_words.push(token);
+            return;
+        }
+
+        match (&self.dict, block_ref) {
+            #[cfg(feature = "default-dict")]
+            (Dict::Static(sd), BlockRef::Pure3Byte { chars, start: x }) => {
+                let sub = &chars[x..x + char_count];
+                // Cache Depth-2 lookup results so 3-grams never re-probe Depth 1/2!
+                let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
+                for i in 0..char_count - 1 {
+                    let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
+                    if i < 16 {
+                        d2_cache[i] = val2;
+                    }
+                    if let Some(v) = val2
+                        && v.is_word()
+                    {
+                        let bs_rel = i * 3;
+                        let gram = unsafe { word.get_unchecked(bs_rel..bs_rel + 6) };
+                        let byte_start = token.byte_start + bs_rel;
+                        new_words.push(Token {
+                            word: gram,
+                            start: token.start + i,
+                            end: token.start + i + 2,
+                            byte_start,
+                            byte_end: byte_start + 6,
+                        });
+                    }
+                }
+                if char_count > 3 {
+                    for i in 0..char_count - 2 {
+                        let val2 = if i < 16 {
+                            d2_cache[i]
+                        } else {
+                            sd.lookup_d2(sub[i], sub[i + 1])
+                        };
+                        if let Some(v) = val2 {
+                            let node = v.d2_node();
+                            let c3 = sub[i + 2];
+                            if node != 0
+                                && v.filter_matches(c3)
+                                && let Some(v3) = sd.lookup_d3(node, c3)
+                                && v3.is_word()
+                            {
+                                let bs_rel = i * 3;
+                                let gram = unsafe { word.get_unchecked(bs_rel..bs_rel + 9) };
+                                let byte_start = token.byte_start + bs_rel;
+                                new_words.push(Token {
+                                    word: gram,
+                                    start: token.start + i,
+                                    end: token.start + i + 3,
+                                    byte_start,
+                                    byte_end: byte_start + 9,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "default-dict")]
+            (
+                Dict::Static(sd),
+                BlockRef::Bmp {
+                    chars,
+                    offsets,
+                    start: x,
+                    ..
+                },
+            ) => {
+                let sub = &chars[x..x + char_count];
+                let base_off = offsets[x];
+                let rel = |k: usize| {
+                    if k == char_count {
+                        word.len()
+                    } else {
+                        (offsets[x + k] - base_off) as usize
+                    }
+                };
+                let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
+                for i in 0..char_count - 1 {
+                    let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
+                    if i < 16 {
+                        d2_cache[i] = val2;
+                    }
+                    if let Some(v) = val2
+                        && v.is_word()
+                    {
+                        let r0 = rel(i);
+                        let r1 = rel(i + 2);
+                        let gram = &word[r0..r1];
+                        let byte_start = token.byte_start + r0;
+                        new_words.push(Token {
+                            word: gram,
+                            start: token.start + i,
+                            end: token.start + i + 2,
+                            byte_start,
+                            byte_end: byte_start + gram.len(),
+                        });
+                    }
+                }
+                if char_count > 3 {
+                    for i in 0..char_count - 2 {
+                        let val2 = if i < 16 {
+                            d2_cache[i]
+                        } else {
+                            sd.lookup_d2(sub[i], sub[i + 1])
+                        };
+                        if let Some(v) = val2 {
+                            let node = v.d2_node();
+                            let c3 = sub[i + 2];
+                            if node != 0
+                                && v.filter_matches(c3)
+                                && let Some(v3) = sd.lookup_d3(node, c3)
+                                && v3.is_word()
+                            {
+                                let r0 = rel(i);
+                                let r1 = rel(i + 3);
+                                let gram = &word[r0..r1];
+                                let byte_start = token.byte_start + r0;
+                                new_words.push(Token {
+                                    word: gram,
+                                    start: token.start + i,
+                                    end: token.start + i + 3,
+                                    byte_start,
+                                    byte_end: byte_start + gram.len(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            (_, BlockRef::NonBmp { chars, start: x }) => {
+                let rel = |k: usize| {
+                    if k == char_count {
+                        word.len()
+                    } else {
+                        (chars[x + k].0 - chars[x].0) as usize
+                    }
+                };
+                let mut push_gram = |i: usize, len: usize| {
+                    let found = match &self.dict {
+                        #[cfg(feature = "default-dict")]
+                        Dict::Static(sd) => {
+                            let gram = &word[rel(i)..rel(i + len)];
+                            sd.get_str(gram).is_some()
+                        }
+                        Dict::Dynamic(dd) => {
+                            let gram_chars = chars[x + i..x + i + len].iter().map(|&(_, c)| c);
+                            dd.trie.get_chars(gram_chars).is_some()
+                        }
+                    };
+                    if found {
+                        let r0 = rel(i);
+                        let gram = &word[r0..rel(i + len)];
+                        let byte_start = token.byte_start + r0;
+                        new_words.push(Token {
+                            word: gram,
+                            start: token.start + i,
+                            end: token.start + i + len,
+                            byte_start,
+                            byte_end: byte_start + gram.len(),
+                        });
+                    }
+                };
+                for i in 0..char_count - 1 {
+                    push_gram(i, 2);
+                }
+                if char_count > 3 {
+                    for i in 0..char_count - 2 {
+                        push_gram(i, 3);
+                    }
+                }
+            }
+            (Dict::Dynamic(_), _) => {
+                // Empty dynamic dict has no 2- or 3-gram dictionary entries.
+            }
+        }
+        new_words.push(token);
+    }
+
     /// Cut the input text in search mode
     pub fn cut_for_search<'a>(&self, sentence: &'a str, hmm: bool) -> Vec<Token<'a>> {
         let mut new_words = Vec::with_capacity(output_capacity(sentence));
         self.cut_each(sentence, hmm, |token, _, block| {
-            let Some(block_ref) = block else {
-                new_words.push(token);
-                return;
-            };
-
-            // Only scan for ASCII connectors when the block actually contains ASCII!
-            let maybe_ascii = match block_ref {
-                BlockRef::Pure3Byte { .. } => false,
-                BlockRef::Bmp { has_ascii, .. } => has_ascii,
-                BlockRef::NonBmp { .. } => true,
-            };
-            if maybe_ascii && token.word.as_bytes().iter().any(|&b| hmm::is_skip_connector(b)) {
-                let mut offset = 0;
-                for part in token.word.split(hmm::is_skip_connector_char) {
-                    if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
-                        let byte_start = token.byte_start + offset;
-                        new_words.push(Token {
-                            word: part,
-                            start: token.start + char_count(&token.word[..offset]),
-                            end: token.start + char_count(&token.word[..offset + part.len()]),
-                            byte_start,
-                            byte_end: byte_start + part.len(),
-                        });
-                    }
-                    offset += part.len() + 1;
-                }
-            }
-
-            let word = token.word;
-            let char_count = token.end - token.start;
-            if char_count <= 2 {
-                new_words.push(token);
-                return;
-            }
-
-            match (&self.dict, block_ref) {
-                #[cfg(feature = "default-dict")]
-                (Dict::Static(sd), BlockRef::Pure3Byte { chars, start: x }) => {
-                    let sub = &chars[x..x + char_count];
-                    // Cache Depth-2 lookup results so 3-grams never re-probe Depth 1/2!
-                    let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
-                    for i in 0..char_count - 1 {
-                        let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
-                        if i < 16 {
-                            d2_cache[i] = val2;
-                        }
-                        if let Some(v) = val2
-                            && v.is_word()
-                        {
-                            let bs_rel = i * 3;
-                            let gram = unsafe { word.get_unchecked(bs_rel..bs_rel + 6) };
-                            let byte_start = token.byte_start + bs_rel;
-                            new_words.push(Token {
-                                word: gram,
-                                start: token.start + i,
-                                end: token.start + i + 2,
-                                byte_start,
-                                byte_end: byte_start + 6,
-                            });
-                        }
-                    }
-                    if char_count > 3 {
-                        for i in 0..char_count - 2 {
-                            let val2 = if i < 16 {
-                                d2_cache[i]
-                            } else {
-                                sd.lookup_d2(sub[i], sub[i + 1])
-                            };
-                            if let Some(v) = val2 {
-                                let node = v.d2_node();
-                                let c3 = sub[i + 2];
-                                if node != 0
-                                    && v.filter_matches(c3)
-                                    && let Some(v3) = sd.lookup_d3(node, c3)
-                                    && v3.is_word()
-                                {
-                                    let bs_rel = i * 3;
-                                    let gram = unsafe { word.get_unchecked(bs_rel..bs_rel + 9) };
-                                    let byte_start = token.byte_start + bs_rel;
-                                    new_words.push(Token {
-                                        word: gram,
-                                        start: token.start + i,
-                                        end: token.start + i + 3,
-                                        byte_start,
-                                        byte_end: byte_start + 9,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                #[cfg(feature = "default-dict")]
-                (
-                    Dict::Static(sd),
-                    BlockRef::Bmp {
-                        chars,
-                        offsets,
-                        start: x,
-                        ..
-                    },
-                ) => {
-                    let sub = &chars[x..x + char_count];
-                    let base_off = offsets[x];
-                    let rel = |k: usize| {
-                        if k == char_count {
-                            word.len()
-                        } else {
-                            (offsets[x + k] - base_off) as usize
-                        }
-                    };
-                    let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
-                    for i in 0..char_count - 1 {
-                        let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
-                        if i < 16 {
-                            d2_cache[i] = val2;
-                        }
-                        if let Some(v) = val2
-                            && v.is_word()
-                        {
-                            let r0 = rel(i);
-                            let r1 = rel(i + 2);
-                            let gram = &word[r0..r1];
-                            let byte_start = token.byte_start + r0;
-                            new_words.push(Token {
-                                word: gram,
-                                start: token.start + i,
-                                end: token.start + i + 2,
-                                byte_start,
-                                byte_end: byte_start + gram.len(),
-                            });
-                        }
-                    }
-                    if char_count > 3 {
-                        for i in 0..char_count - 2 {
-                            let val2 = if i < 16 {
-                                d2_cache[i]
-                            } else {
-                                sd.lookup_d2(sub[i], sub[i + 1])
-                            };
-                            if let Some(v) = val2 {
-                                let node = v.d2_node();
-                                let c3 = sub[i + 2];
-                                if node != 0
-                                    && v.filter_matches(c3)
-                                    && let Some(v3) = sd.lookup_d3(node, c3)
-                                    && v3.is_word()
-                                {
-                                    let r0 = rel(i);
-                                    let r1 = rel(i + 3);
-                                    let gram = &word[r0..r1];
-                                    let byte_start = token.byte_start + r0;
-                                    new_words.push(Token {
-                                        word: gram,
-                                        start: token.start + i,
-                                        end: token.start + i + 3,
-                                        byte_start,
-                                        byte_end: byte_start + gram.len(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                (_, BlockRef::NonBmp { chars, start: x }) => {
-                    let rel = |k: usize| {
-                        if k == char_count {
-                            word.len()
-                        } else {
-                            (chars[x + k].0 - chars[x].0) as usize
-                        }
-                    };
-                    let mut push_gram = |i: usize, len: usize| {
-                        let found = match &self.dict {
-                            #[cfg(feature = "default-dict")]
-                            Dict::Static(sd) => {
-                                let gram = &word[rel(i)..rel(i + len)];
-                                sd.get_str(gram).is_some()
-                            }
-                            Dict::Dynamic(dd) => {
-                                let gram_chars = chars[x + i..x + i + len].iter().map(|&(_, c)| c);
-                                dd.trie.get_chars(gram_chars).is_some()
-                            }
-                        };
-                        if found {
-                            let r0 = rel(i);
-                            let gram = &word[r0..rel(i + len)];
-                            let byte_start = token.byte_start + r0;
-                            new_words.push(Token {
-                                word: gram,
-                                start: token.start + i,
-                                end: token.start + i + len,
-                                byte_start,
-                                byte_end: byte_start + gram.len(),
-                            });
-                        }
-                    };
-                    for i in 0..char_count - 1 {
-                        push_gram(i, 2);
-                    }
-                    if char_count > 3 {
-                        for i in 0..char_count - 2 {
-                            push_gram(i, 3);
-                        }
-                    }
-                }
-                (Dict::Dynamic(_), _) => {
-                    // Empty dynamic dict has no 2- or 3-gram dictionary entries.
+            if let Some(block_ref) = block {
+                let is_short_pure3 = matches!(block_ref, BlockRef::Pure3Byte { .. }) && (token.end - token.start) <= 2;
+                if !is_short_pure3 {
+                    self.emit_search_token(token, block_ref, &mut new_words);
+                    return;
                 }
             }
             new_words.push(token);
