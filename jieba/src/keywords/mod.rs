@@ -335,5 +335,11 @@ mod tests {
         let config = KeywordExtractConfig::builder().min_keyword_length(0).build();
         assert!(config.is_keyword(""));
         assert!(!config.is_keyword("AND"));
+        assert!(config.is_keyword(&"A".repeat(70)));
+
+        let empty_sw = KeywordExtractConfig::builder()
+            .set_stop_words(std::collections::BTreeSet::new())
+            .build();
+        assert!(empty_sw.is_keyword("the"));
     }
 }
