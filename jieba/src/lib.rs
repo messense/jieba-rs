@@ -746,7 +746,16 @@ impl Jieba {
             // Words come shortest first, so on a tie the longer one wins.
             let mut best: Option<RouteEntry> = None;
             self.trie.for_each_prefix_at(chars, idx, |end, word_id| {
-                let prob = self.log_freqs[word_id as usize] - logtotal + route[end].prob;
+                let log_freq = self.log_freqs[word_id as usize];
+                // A word of frequency 0 is not a candidate, as in Python
+                // jieba, where `del_word` sets that frequency. Its ln(0) of
+                // -inf would otherwise be the only choice where no other word
+                // starts, and every route through it would tie at -inf, which
+                // the longest word wins.
+                if log_freq == f64::NEG_INFINITY {
+                    return;
+                }
+                let prob = log_freq - logtotal + route[end].prob;
                 if best.is_none_or(|b| prob > b.prob || (prob == b.prob && end > b.end)) {
                     best = Some(RouteEntry { prob, end, word_id });
                 }
@@ -2273,6 +2282,29 @@ mod tests {
         let tokens = jieba.cut("测试", false);
         let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
         expect![[r#"["测试"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_does_not_change_the_rest_of_the_route() {
+        let mut jieba = Jieba::new();
+        // A frequency of 0 deletes the word, like `del_word` in Python jieba,
+        // which cuts this as with "的" still in the dictionary.
+        jieba.add_word("的", Some(0), None);
+        let tokens = jieba.cut("结婚的和尚未结婚的", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["结婚", "的", "和", "尚未", "结婚", "的"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    fn test_zero_freq_word_is_not_a_candidate() {
+        let mut jieba = Jieba::empty();
+        // Even where no other word starts, a word of frequency 0 is not picked.
+        let userdict = "和 50\n和尚 10\n尚未 100\n未 5\n龘龘 0\n";
+        jieba.load_dict(&mut BufReader::new(userdict.as_bytes())).unwrap();
+        let tokens = jieba.cut("和尚未龘龘", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["和", "尚未", "龘", "龘"]"#]].assert_eq(&format!("{:?}", words));
     }
 
     #[test]
