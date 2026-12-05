@@ -922,6 +922,26 @@ impl Jieba {
         }
     }
 
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn tag_hint(tag: u8) -> i32 {
+        if tag == NO_TAG { NO_MATCH } else { tag as i32 }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn ensure_static_route(route: &mut Vec<StaticRouteEntry>, n: usize) {
+        if n + 1 > route.len() {
+            route.resize(
+                n + 1,
+                StaticRouteEntry {
+                    prob: 0.0,
+                    end_and_tag: static_dict::NO_TAG_SHIFTED,
+                },
+            );
+        }
+    }
+
     /// Segment a pure 3-byte CJK block using `StaticDict` into a pre-sized `route` slice.
     #[cfg(feature = "default-dict")]
     #[inline(always)]
@@ -943,10 +963,8 @@ impl Jieba {
             while x < n {
                 let entry = unsafe { *route.get_unchecked(x) };
                 let y = entry.end();
-                let tag = entry.tag_id();
-                let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
                 let word = unsafe { block.get_unchecked(x * 3..y * 3) };
-                words(word, hint, y - x, x);
+                words(word, Self::tag_hint(entry.tag_id()), y - x, x);
                 x = y;
             }
             return;
@@ -965,10 +983,8 @@ impl Jieba {
                     self.cut_unjoined_static_pure3(sd, block, chars, route, start, x, words, hmm_context);
                     left = None;
                 }
-                let tag = entry.tag_id();
-                let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
                 let word = unsafe { block.get_unchecked(x * 3..y * 3) };
-                words(word, hint, y - x, x);
+                words(word, Self::tag_hint(entry.tag_id()), y - x, x);
             }
             x = y;
         }
@@ -988,16 +1004,7 @@ impl Jieba {
         route: &mut Vec<StaticRouteEntry>,
         hmm_context: &mut hmm::HmmContext,
     ) {
-        let n = chars.len();
-        if n + 1 > route.len() {
-            route.resize(
-                n + 1,
-                StaticRouteEntry {
-                    prob: 0.0,
-                    end_and_tag: static_dict::NO_TAG_SHIFTED,
-                },
-            );
-        }
+        Self::ensure_static_route(route, chars.len());
         self.cut_route_static_pure3_slice::<HMM>(sd, block, chars, words, route, hmm_context);
     }
 
@@ -1017,9 +1024,8 @@ impl Jieba {
     ) {
         if y - x == 1 {
             let tag = unsafe { route.get_unchecked(x).tag_id() };
-            let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
             let word = unsafe { block.get_unchecked(x * 3..y * 3) };
-            words(word, hint, 1, x);
+            words(word, Self::tag_hint(tag), 1, x);
             return;
         }
         if !sd.contains_u16(&chars[x..y]) {
@@ -1027,9 +1033,8 @@ impl Jieba {
         } else {
             for pos in x..y {
                 let tag = unsafe { route.get_unchecked(pos).tag_id() };
-                let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
                 let word = unsafe { block.get_unchecked(pos * 3..(pos + 1) * 3) };
-                words(word, hint, 1, pos);
+                words(word, Self::tag_hint(tag), 1, pos);
             }
         }
     }
@@ -1069,9 +1074,7 @@ impl Jieba {
                     self.cut_run_static_bmp::<HMM>(sd, block, chars, offsets, route, start, x, words, hmm_context);
                     left = None;
                 }
-                let tag = entry.tag_id();
-                let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
-                words(&block[byte_at(x)..byte_at(y)], hint, y - x, x);
+                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(entry.tag_id()), y - x, x);
             }
             x = y;
         }
@@ -1092,16 +1095,7 @@ impl Jieba {
         route: &mut Vec<StaticRouteEntry>,
         hmm_context: &mut hmm::HmmContext,
     ) {
-        let n = chars.len();
-        if n + 1 > route.len() {
-            route.resize(
-                n + 1,
-                StaticRouteEntry {
-                    prob: 0.0,
-                    end_and_tag: static_dict::NO_TAG_SHIFTED,
-                },
-            );
-        }
+        Self::ensure_static_route(route, chars.len());
         self.cut_route_static_bmp_slice::<HMM>(sd, block, chars, offsets, words, route, hmm_context);
     }
 
@@ -1123,26 +1117,59 @@ impl Jieba {
         let byte_at = |idx: usize| offsets.get(idx).map_or(block.len(), |&o| o as usize);
         if HMM {
             if y - x == 1 {
-                let tag = route[x].tag_id();
-                let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
-                words(&block[byte_at(x)..byte_at(y)], hint, 1, x);
+                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(route[x].tag_id()), 1, x);
             } else if !sd.contains_u16(&chars[x..y]) {
                 self.hmm_cut_bmp(block, chars, offsets, x, y, words, hmm_context);
             } else {
                 for pos in x..y {
-                    let tag = route[pos].tag_id();
-                    let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
+                    let hint = Self::tag_hint(route[pos].tag_id());
                     words(&block[byte_at(pos)..byte_at(pos + 1)], hint, 1, pos);
                 }
             }
         } else {
             let hint = if y - x == 1 {
-                let tag = route[x].tag_id();
-                if tag == NO_TAG { NO_MATCH } else { tag as i32 }
+                Self::tag_hint(route[x].tag_id())
             } else {
                 NO_MATCH
             };
             words(&block[byte_at(x)..byte_at(y)], hint, y - x, x);
+        }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_run_static_non_bmp<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[(u32, char)],
+        mapped: &[u16],
+        route: &[StaticRouteEntry],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        if HMM {
+            if y - x == 1 {
+                let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+                words(w, Self::tag_hint(route[x].tag_id()), 1, x);
+            } else if !sd.contains_u16(&mapped[x..y]) {
+                self.hmm_cut_full(block, chars, x, y, words, hmm_context);
+            } else {
+                for pos in x..y {
+                    let w = &block[Self::byte_at_full(block, chars, pos)..Self::byte_at_full(block, chars, pos + 1)];
+                    words(w, Self::tag_hint(route[pos].tag_id()), 1, pos);
+                }
+            }
+        } else {
+            let hint = if y - x == 1 {
+                Self::tag_hint(route[x].tag_id())
+            } else {
+                NO_MATCH
+            };
+            let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+            words(w, hint, y - x, x);
         }
     }
 
@@ -1161,10 +1188,10 @@ impl Jieba {
     ) {
         // StaticDict contains 0 non-BMP characters, so any non-BMP char is OOV
         // and cannot be part of any dictionary word. Map non-BMP to 0xFFFF sentinel.
-        let mut mapped: Vec<u16> = Vec::with_capacity(chars.len());
-        for &(_, c) in chars {
-            mapped.push(if (c as u32) < 0x1_0000 { c as u16 } else { 0xFFFF });
-        }
+        let mapped: Vec<u16> = chars
+            .iter()
+            .map(|&(_, c)| if (c as u32) < 0x1_0000 { c as u16 } else { 0xFFFF })
+            .collect();
         sd.calc_route_u16(&mapped, route);
         let n = chars.len();
         let mut x = 0;
@@ -1179,71 +1206,16 @@ impl Jieba {
                 }
             } else {
                 if let Some(start) = left {
-                    if HMM {
-                        if x - start == 1 {
-                            let tag = route[start].tag_id();
-                            let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
-                            let w =
-                                &block[Self::byte_at_full(block, chars, start)..Self::byte_at_full(block, chars, x)];
-                            words(w, hint, 1, start);
-                        } else if !sd.contains_u16(&mapped[start..x]) {
-                            self.hmm_cut_full(block, chars, start, x, words, hmm_context);
-                        } else {
-                            for pos in start..x {
-                                let tag = route[pos].tag_id();
-                                let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
-                                let w = &block
-                                    [Self::byte_at_full(block, chars, pos)..Self::byte_at_full(block, chars, pos + 1)];
-                                words(w, hint, 1, pos);
-                            }
-                        }
-                    } else {
-                        let hint = if x - start == 1 {
-                            let tag = route[start].tag_id();
-                            if tag == NO_TAG { NO_MATCH } else { tag as i32 }
-                        } else {
-                            NO_MATCH
-                        };
-                        let w = &block[Self::byte_at_full(block, chars, start)..Self::byte_at_full(block, chars, x)];
-                        words(w, hint, x - start, start);
-                    }
+                    self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, route, start, x, words, hmm_context);
                     left = None;
                 }
-                let tag = entry.tag_id();
-                let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
                 let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
-                words(w, hint, y - x, x);
+                words(w, Self::tag_hint(entry.tag_id()), y - x, x);
             }
             x = y;
         }
         if let Some(start) = left {
-            if HMM {
-                if n - start == 1 {
-                    let tag = route[start].tag_id();
-                    let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
-                    let w = &block[Self::byte_at_full(block, chars, start)..Self::byte_at_full(block, chars, n)];
-                    words(w, hint, 1, start);
-                } else if !sd.contains_u16(&mapped[start..n]) {
-                    self.hmm_cut_full(block, chars, start, n, words, hmm_context);
-                } else {
-                    for pos in start..n {
-                        let tag = route[pos].tag_id();
-                        let hint = if tag == NO_TAG { NO_MATCH } else { tag as i32 };
-                        let w =
-                            &block[Self::byte_at_full(block, chars, pos)..Self::byte_at_full(block, chars, pos + 1)];
-                        words(w, hint, 1, pos);
-                    }
-                }
-            } else {
-                let hint = if n - start == 1 {
-                    let tag = route[start].tag_id();
-                    if tag == NO_TAG { NO_MATCH } else { tag as i32 }
-                } else {
-                    NO_MATCH
-                };
-                let w = &block[Self::byte_at_full(block, chars, start)..Self::byte_at_full(block, chars, n)];
-                words(w, hint, n - start, start);
-            }
+            self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, route, start, n, words, hmm_context);
         }
     }
 
@@ -1768,6 +1740,58 @@ impl Jieba {
         tokens
     }
 
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn emit_static_cut_all_pure3<'a>(
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        byte_offset_in_sentence: usize,
+        block_unicode_start: usize,
+        tokens: &mut Vec<Token<'a>>,
+    ) {
+        sd.for_each_prefix_u16::<true>(chars, |idx, end| {
+            let bs_rel = idx * 3;
+            let be_rel = end * 3;
+            let word = unsafe { block.get_unchecked(bs_rel..be_rel) };
+            let bs = byte_offset_in_sentence + bs_rel;
+            tokens.push(Token {
+                word,
+                start: block_unicode_start + idx,
+                end: block_unicode_start + end,
+                byte_start: bs,
+                byte_end: bs + word.len(),
+            });
+        });
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_static_cut_all_bmp<'a>(
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        offsets: &[u32],
+        byte_offset_in_sentence: usize,
+        block_unicode_start: usize,
+        tokens: &mut Vec<Token<'a>>,
+    ) {
+        sd.for_each_prefix_u16::<false>(chars, |idx, end| {
+            let bs_rel = offsets[idx] as usize;
+            let be_rel = offsets.get(end).map_or(block.len(), |&o| o as usize);
+            let word = &block[bs_rel..be_rel];
+            let bs = byte_offset_in_sentence + bs_rel;
+            tokens.push(Token {
+                word,
+                start: block_unicode_start + idx,
+                end: block_unicode_start + end,
+                byte_start: bs,
+                byte_end: bs + word.len(),
+            });
+        });
+    }
+
     /// Cut the input text, return all possible words
     pub fn cut_all<'a>(&self, sentence: &'a str) -> Vec<Token<'a>> {
         let base = sentence.as_ptr() as usize;
@@ -1800,37 +1824,23 @@ impl Jieba {
                         unicode_offset += n;
                         let chars = &chars_buf[..n];
                         match kind {
-                            BlockKind::Pure3Byte => {
-                                sd.for_each_prefix_u16::<true>(chars, |idx, end| {
-                                    let bs_rel = idx * 3;
-                                    let be_rel = end * 3;
-                                    let word = unsafe { block.get_unchecked(bs_rel..be_rel) };
-                                    let bs = byte_offset_in_sentence + bs_rel;
-                                    tokens.push(Token {
-                                        word,
-                                        start: block_unicode_start + idx,
-                                        end: block_unicode_start + end,
-                                        byte_start: bs,
-                                        byte_end: bs + word.len(),
-                                    });
-                                });
-                            }
-                            BlockKind::Bmp { .. } => {
-                                let offsets = &offsets_buf[..n];
-                                sd.for_each_prefix_u16::<false>(chars, |idx, end| {
-                                    let bs_rel = offsets[idx] as usize;
-                                    let be_rel = offsets.get(end).map_or(block.len(), |&o| o as usize);
-                                    let word = &block[bs_rel..be_rel];
-                                    let bs = byte_offset_in_sentence + bs_rel;
-                                    tokens.push(Token {
-                                        word,
-                                        start: block_unicode_start + idx,
-                                        end: block_unicode_start + end,
-                                        byte_start: bs,
-                                        byte_end: bs + word.len(),
-                                    });
-                                });
-                            }
+                            BlockKind::Pure3Byte => Self::emit_static_cut_all_pure3(
+                                sd,
+                                block,
+                                chars,
+                                byte_offset_in_sentence,
+                                block_unicode_start,
+                                &mut tokens,
+                            ),
+                            BlockKind::Bmp { .. } => Self::emit_static_cut_all_bmp(
+                                sd,
+                                block,
+                                chars,
+                                &offsets_buf[..n],
+                                byte_offset_in_sentence,
+                                block_unicode_start,
+                                &mut tokens,
+                            ),
                             BlockKind::NonBmp => unreachable!(),
                         }
                     }
@@ -1920,37 +1930,27 @@ impl Jieba {
                                 BlockKind::Pure3Byte => {
                                     let chars = &buf.chars_u16;
                                     unicode_offset += chars.len();
-                                    sd.for_each_prefix_u16::<true>(chars, |idx, end| {
-                                        let bs_rel = idx * 3;
-                                        let be_rel = end * 3;
-                                        let word = unsafe { block.get_unchecked(bs_rel..be_rel) };
-                                        let bs = byte_offset_in_sentence + bs_rel;
-                                        tokens.push(Token {
-                                            word,
-                                            start: block_unicode_start + idx,
-                                            end: block_unicode_start + end,
-                                            byte_start: bs,
-                                            byte_end: bs + word.len(),
-                                        });
-                                    });
+                                    Self::emit_static_cut_all_pure3(
+                                        sd,
+                                        block,
+                                        chars,
+                                        byte_offset_in_sentence,
+                                        block_unicode_start,
+                                        tokens,
+                                    );
                                 }
                                 BlockKind::Bmp { .. } => {
                                     let chars = &buf.chars_u16;
-                                    let offsets = &buf.offsets;
                                     unicode_offset += chars.len();
-                                    sd.for_each_prefix_u16::<false>(chars, |idx, end| {
-                                        let bs_rel = offsets[idx] as usize;
-                                        let be_rel = offsets.get(end).map_or(block.len(), |&o| o as usize);
-                                        let word = &block[bs_rel..be_rel];
-                                        let bs = byte_offset_in_sentence + bs_rel;
-                                        tokens.push(Token {
-                                            word,
-                                            start: block_unicode_start + idx,
-                                            end: block_unicode_start + end,
-                                            byte_start: bs,
-                                            byte_end: bs + word.len(),
-                                        });
-                                    });
+                                    Self::emit_static_cut_all_bmp(
+                                        sd,
+                                        block,
+                                        chars,
+                                        &buf.offsets,
+                                        byte_offset_in_sentence,
+                                        block_unicode_start,
+                                        tokens,
+                                    );
                                 }
                                 BlockKind::NonBmp => {
                                     let chars = &buf.chars_full;
@@ -2002,6 +2002,70 @@ impl Jieba {
         });
     }
 
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn emit_static_search_grams<'a>(
+        sd: &StaticDict,
+        token: &Token<'a>,
+        sub: &[u16],
+        rel: impl Fn(usize) -> usize,
+        new_words: &mut Vec<Token<'a>>,
+    ) {
+        let word = token.word;
+        let char_count = sub.len();
+        // Cache Depth-2 lookup results so 3-grams never re-probe Depth 1/2.
+        let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
+        for i in 0..char_count - 1 {
+            let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
+            if i < 16 {
+                d2_cache[i] = val2;
+            }
+            if let Some(v) = val2
+                && v.is_word()
+            {
+                let r0 = rel(i);
+                let gram = &word[r0..rel(i + 2)];
+                let byte_start = token.byte_start + r0;
+                new_words.push(Token {
+                    word: gram,
+                    start: token.start + i,
+                    end: token.start + i + 2,
+                    byte_start,
+                    byte_end: byte_start + gram.len(),
+                });
+            }
+        }
+        if char_count > 3 {
+            for i in 0..char_count - 2 {
+                let val2 = if i < 16 {
+                    d2_cache[i]
+                } else {
+                    sd.lookup_d2(sub[i], sub[i + 1])
+                };
+                if let Some(v) = val2 {
+                    let node = v.d2_node();
+                    let c3 = sub[i + 2];
+                    if node != 0
+                        && v.filter_matches(c3)
+                        && let Some(v3) = sd.lookup_d3(node, c3)
+                        && v3.is_word()
+                    {
+                        let r0 = rel(i);
+                        let gram = &word[r0..rel(i + 3)];
+                        let byte_start = token.byte_start + r0;
+                        new_words.push(Token {
+                            word: gram,
+                            start: token.start + i,
+                            end: token.start + i + 3,
+                            byte_start,
+                            byte_end: byte_start + gram.len(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     #[inline(never)]
     fn emit_search_token<'a>(&self, token: Token<'a>, block_ref: BlockRef<'_>, new_words: &mut Vec<Token<'a>>) {
         // Only scan for ASCII connectors when the block actually contains ASCII!
@@ -2037,58 +2101,7 @@ impl Jieba {
         match (&self.dict, block_ref) {
             #[cfg(feature = "default-dict")]
             (Dict::Static(sd), BlockRef::Pure3Byte { chars, start: x }) => {
-                let sub = &chars[x..x + char_count];
-                // Cache Depth-2 lookup results so 3-grams never re-probe Depth 1/2!
-                let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
-                for i in 0..char_count - 1 {
-                    let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
-                    if i < 16 {
-                        d2_cache[i] = val2;
-                    }
-                    if let Some(v) = val2
-                        && v.is_word()
-                    {
-                        let bs_rel = i * 3;
-                        let gram = unsafe { word.get_unchecked(bs_rel..bs_rel + 6) };
-                        let byte_start = token.byte_start + bs_rel;
-                        new_words.push(Token {
-                            word: gram,
-                            start: token.start + i,
-                            end: token.start + i + 2,
-                            byte_start,
-                            byte_end: byte_start + 6,
-                        });
-                    }
-                }
-                if char_count > 3 {
-                    for i in 0..char_count - 2 {
-                        let val2 = if i < 16 {
-                            d2_cache[i]
-                        } else {
-                            sd.lookup_d2(sub[i], sub[i + 1])
-                        };
-                        if let Some(v) = val2 {
-                            let node = v.d2_node();
-                            let c3 = sub[i + 2];
-                            if node != 0
-                                && v.filter_matches(c3)
-                                && let Some(v3) = sd.lookup_d3(node, c3)
-                                && v3.is_word()
-                            {
-                                let bs_rel = i * 3;
-                                let gram = unsafe { word.get_unchecked(bs_rel..bs_rel + 9) };
-                                let byte_start = token.byte_start + bs_rel;
-                                new_words.push(Token {
-                                    word: gram,
-                                    start: token.start + i,
-                                    end: token.start + i + 3,
-                                    byte_start,
-                                    byte_end: byte_start + 9,
-                                });
-                            }
-                        }
-                    }
-                }
+                Self::emit_static_search_grams(sd, &token, &chars[x..x + char_count], |k| k * 3, new_words);
             }
             #[cfg(feature = "default-dict")]
             (
@@ -2100,7 +2113,6 @@ impl Jieba {
                     ..
                 },
             ) => {
-                let sub = &chars[x..x + char_count];
                 let base_off = offsets[x];
                 let rel = |k: usize| {
                     if k == char_count {
@@ -2109,58 +2121,7 @@ impl Jieba {
                         (offsets[x + k] - base_off) as usize
                     }
                 };
-                let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
-                for i in 0..char_count - 1 {
-                    let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
-                    if i < 16 {
-                        d2_cache[i] = val2;
-                    }
-                    if let Some(v) = val2
-                        && v.is_word()
-                    {
-                        let r0 = rel(i);
-                        let r1 = rel(i + 2);
-                        let gram = &word[r0..r1];
-                        let byte_start = token.byte_start + r0;
-                        new_words.push(Token {
-                            word: gram,
-                            start: token.start + i,
-                            end: token.start + i + 2,
-                            byte_start,
-                            byte_end: byte_start + gram.len(),
-                        });
-                    }
-                }
-                if char_count > 3 {
-                    for i in 0..char_count - 2 {
-                        let val2 = if i < 16 {
-                            d2_cache[i]
-                        } else {
-                            sd.lookup_d2(sub[i], sub[i + 1])
-                        };
-                        if let Some(v) = val2 {
-                            let node = v.d2_node();
-                            let c3 = sub[i + 2];
-                            if node != 0
-                                && v.filter_matches(c3)
-                                && let Some(v3) = sd.lookup_d3(node, c3)
-                                && v3.is_word()
-                            {
-                                let r0 = rel(i);
-                                let r1 = rel(i + 3);
-                                let gram = &word[r0..r1];
-                                let byte_start = token.byte_start + r0;
-                                new_words.push(Token {
-                                    word: gram,
-                                    start: token.start + i,
-                                    end: token.start + i + 3,
-                                    byte_start,
-                                    byte_end: byte_start + gram.len(),
-                                });
-                            }
-                        }
-                    }
-                }
+                Self::emit_static_search_grams(sd, &token, &chars[x..x + char_count], rel, new_words);
             }
             (_, BlockRef::NonBmp { chars, start: x }) => {
                 let rel = |k: usize| {

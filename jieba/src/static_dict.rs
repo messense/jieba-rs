@@ -7,14 +7,14 @@
 //!   plus ASCII (1 KiB) and a tiny sorted slice for other characters. Each
 //!   entry holds `log_prob = (ln(freq) - ln(total)) as f32` and `tag_id`
 //!   inline, so single-character lookups touch neither `log_freqs` nor `records`.
-//! - Depth 2: compact 12-byte AoS open-addressed table (`262,144` slots = 3.0 MiB,
-//!   ~68% load) storing `(key, log_prob, meta)` in a single cache line, with
-//!   hardware software-prefetching ahead of the DP loop so L2 latency is hidden
-//!   without a mispredicted Bloom branch.
-//! - Depth 3+: Compressed Sparse Row (CSR) sorted children arrays (`d3_chars`:
-//!   600 KiB, `d3_vals`: 2.4 MiB, `d3_offsets`: 760 KiB). Median fanout is 1.
+//! - Depth 2: 256 KiB 3-bit blocked Bloom filter (`32,768 × u64`, ~1.1% FPR)
+//!   fronting a frequency-sorted 12-byte AoS open-addressed table (`262,144`
+//!   slots = 3.0 MiB, ~68% load) storing `(key, log_prob, meta)` in a single
+//!   cache line.
+//! - Depth 3+: Compressed Sparse Row (CSR) sorted AoS children array
+//!   (`d3_edges`: 12 bytes per edge, `d3_offsets`: ~760 KiB). Median fanout is 1.
 //!
-//! Total hot working set for 95% of lookups is ~3.2 MiB (vs ~19.2 MiB for the
+//! Total hot working set for 95% of lookups is ~3.4 MiB (vs ~19.2 MiB for the
 //! generic `CharTrie` + `log_freqs`), keeping multi-core workloads inside L2.
 
 #![cfg(feature = "default-dict")]
@@ -694,6 +694,15 @@ impl StaticDict {
         }
     }
 
+    #[inline(always)]
+    fn root_lookup_fast<const PURE_CJK: bool>(&self, ch: u16) -> RootSlot {
+        if PURE_CJK {
+            unsafe { *self.root_cjk.get_unchecked((ch - CJK_MIN) as usize) }
+        } else {
+            self.root_lookup(ch)
+        }
+    }
+
     /// Compute the optimal DP route over `chars` into `route[0..=chars.len()]`.
     /// When `PURE_CJK` is true, every `c` in `chars` is guaranteed in `CJK_MIN..=CJK_MAX`.
     #[inline(always)]
@@ -708,21 +717,10 @@ impl StaticDict {
         }
 
         let log1 = self.log1_f32;
-        let root_cjk = &self.root_cjk;
-        let d2_bloom = &self.d2_bloom;
 
         for idx in (0..n).rev() {
             let c1 = unsafe { *chars.get_unchecked(idx) };
-            let r1 = if PURE_CJK {
-                unsafe { *root_cjk.get_unchecked((c1 - CJK_MIN) as usize) }
-            } else {
-                let off = c1.wrapping_sub(CJK_MIN);
-                if (off as usize) < CJK_LEN {
-                    unsafe { *root_cjk.get_unchecked(off as usize) }
-                } else {
-                    self.root_lookup(c1)
-                }
-            };
+            let r1 = self.root_lookup_fast::<PURE_CJK>(c1);
 
             let next_prob = unsafe { route.get_unchecked(idx + 1).prob };
             let (mut best_prob, mut best_end_tag) = if r1.is_word() {
@@ -734,13 +732,7 @@ impl StaticDict {
             let d1_id = r1.d1_id();
             if d1_id != 0 && idx + 1 < n {
                 let c2 = unsafe { *chars.get_unchecked(idx + 1) };
-                let key2 = (d1_id << 16) | (c2 as u32);
-                let h = (key2 as u64).wrapping_mul(HASH_MUL);
-                let bword = unsafe { *d2_bloom.get_unchecked((h >> BLOOM_SHIFT) as usize) };
-                let bmask = bloom_mask(h);
-                if (bword & bmask) == bmask
-                    && let Some(val2) = self.probe_d2_raw(key2, h)
-                {
+                if let Some(val2) = self.lookup_d2_from_d1(d1_id, c2) {
                     if val2.is_word() {
                         let p = val2.log_prob + unsafe { route.get_unchecked(idx + 2).prob };
                         if p >= best_prob {
@@ -784,21 +776,10 @@ impl StaticDict {
     #[inline(always)]
     pub(crate) fn for_each_prefix_u16<const PURE_CJK: bool>(&self, chars: &[u16], mut emit: impl FnMut(usize, usize)) {
         let n = chars.len();
-        let root_cjk = &self.root_cjk;
-        let d2_bloom = &self.d2_bloom;
 
         for pos in 0..n {
             let c1 = unsafe { *chars.get_unchecked(pos) };
-            let r1 = if PURE_CJK {
-                unsafe { *root_cjk.get_unchecked((c1 - CJK_MIN) as usize) }
-            } else {
-                let off = c1.wrapping_sub(CJK_MIN);
-                if (off as usize) < CJK_LEN {
-                    unsafe { *root_cjk.get_unchecked(off as usize) }
-                } else {
-                    self.root_lookup(c1)
-                }
-            };
+            let r1 = self.root_lookup_fast::<PURE_CJK>(c1);
 
             if r1.is_word() {
                 emit(pos, pos + 1);
@@ -808,14 +789,7 @@ impl StaticDict {
                 continue;
             }
             let c2 = unsafe { *chars.get_unchecked(pos + 1) };
-            let key2 = (d1_id << 16) | (c2 as u32);
-            let h = (key2 as u64).wrapping_mul(HASH_MUL);
-            let bword = unsafe { *d2_bloom.get_unchecked((h >> BLOOM_SHIFT) as usize) };
-            let bmask = bloom_mask(h);
-            if (bword & bmask) != bmask {
-                continue;
-            }
-            let Some(val2) = self.probe_d2_raw(key2, h) else {
+            let Some(val2) = self.lookup_d2_from_d1(d1_id, c2) else {
                 continue;
             };
             if val2.is_word() {
