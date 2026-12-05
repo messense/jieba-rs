@@ -104,6 +104,10 @@ mod hmm;
 #[cfg(any(feature = "tfidf", feature = "textrank"))]
 mod keywords;
 mod posseg;
+mod simd;
+mod splitter;
+#[cfg(feature = "default-dict")]
+mod static_dict;
 mod trie;
 
 /// Builds the POS-tagging model from scratch, the one-time cost of the first
@@ -117,14 +121,20 @@ pub fn __bench_load_posseg_data() -> impl Sized {
 #[cfg(feature = "default-dict")]
 include_flate::flate!(static DEFAULT_DICT: str from "src/data/dict.txt" with zstd);
 
+#[cfg(feature = "default-dict")]
+use std::sync::Arc;
+
+use splitter::{BlockBuf, BlockKind, FastBlock, FastSplitter};
+#[cfg(feature = "default-dict")]
+use static_dict::{D2Val, NO_TAG, RouteEntry as StaticRouteEntry, StaticDict, default_static_dict};
 use trie::CharTrie;
 
-/// Word id meaning "not looked up in the dictionary".
-const NO_MATCH: i32 = i32::MIN;
+/// Word/tag hint meaning "not looked up in the dictionary".
+pub(crate) const NO_MATCH: i32 = i32::MIN;
 
-/// One step of the best segmentation of a block.
+/// One step of the best segmentation of a block for the dynamic dictionary.
 #[derive(Clone, Copy)]
-struct RouteEntry {
+struct DynRouteEntry {
     /// Log-probability of the rest of the block from this character.
     prob: f64,
     /// Index of the character after the chosen word.
@@ -137,16 +147,29 @@ struct RouteEntry {
 /// Where a token sits in the dictionary block it was cut from, so a caller
 /// can use the block's decoded characters instead of decoding the token
 /// again.
-struct BlockRef<'b> {
-    chars: &'b [(u32, char)],
-    /// Index in `chars` of the token's first character.
-    start: usize,
+#[cfg_attr(not(feature = "default-dict"), allow(dead_code))]
+pub(crate) enum BlockRef<'b> {
+    Pure3Byte {
+        chars: &'b [u16],
+        start: usize,
+    },
+    Bmp {
+        chars: &'b [u16],
+        offsets: &'b [u32],
+        has_ascii: bool,
+        start: usize,
+    },
+    NonBmp {
+        chars: &'b [(u32, char)],
+        start: usize,
+    },
 }
 
 /// Initial capacity for a result vector over `sentence`: generous for a
 /// short input, so that segmenting a sentence allocates once, but bounded,
 /// so that a long input with few tokens does not hand back a mostly empty
 /// allocation.
+#[inline(always)]
 fn output_capacity(sentence: &str) -> usize {
     const MAX_INITIAL_CAPACITY: usize = 1 << 12;
     (sentence.len() / 2).min(MAX_INITIAL_CAPACITY)
@@ -156,11 +179,10 @@ fn output_capacity(sentence: &str) -> usize {
 /// allocates only its output.
 #[derive(Default)]
 struct Scratch {
-    route: Vec<RouteEntry>,
-    /// The characters of the block being segmented: byte offset within the
-    /// block and value. Decoded once by the splitter and used by every
-    /// later pass.
-    chars: Vec<(u32, char)>,
+    #[cfg(feature = "default-dict")]
+    route_static: Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+    route_dyn: Vec<DynRouteEntry>,
+    buf: BlockBuf,
     hmm: hmm::HmmContext,
 }
 
@@ -178,8 +200,10 @@ pub(crate) fn release_if_huge<T>(buf: &mut Vec<T>, max_bytes: usize) {
 
 impl Scratch {
     fn release_if_huge(&mut self) {
-        release_if_huge(&mut self.route, SCRATCH_BUDGET);
-        release_if_huge(&mut self.chars, SCRATCH_BUDGET);
+        #[cfg(feature = "default-dict")]
+        release_if_huge(&mut self.route_static, SCRATCH_BUDGET);
+        release_if_huge(&mut self.route_dyn, SCRATCH_BUDGET);
+        self.buf.release_if_huge();
         self.hmm.release_if_huge();
     }
 }
@@ -190,7 +214,7 @@ thread_local! {
 
 /// The CJK Unified Ideographs ranges other than the main block.
 #[inline]
-fn is_cjk_extension(c: char) -> bool {
+pub(crate) fn is_cjk_extension(c: char) -> bool {
     matches!(c,
         '\u{3400}'..='\u{4DBF}'
         | '\u{F900}'..='\u{FAFF}'
@@ -207,18 +231,21 @@ fn is_cjk_extension(c: char) -> bool {
 /// extensions: nearly every character of ordinary text falls in it, and a
 /// single range check is much cheaper than the vectorised nine-range test
 /// the compiler otherwise emits.
+#[cfg(any(test, feature = "default-dict", feature = "tfidf", feature = "textrank"))]
 #[inline(always)]
-fn is_cjk_main(c: char) -> bool {
+pub(crate) fn is_cjk_main(c: char) -> bool {
     matches!(c, '\u{4E00}'..='\u{9FFF}')
 }
 
 /// Check if a character is in a CJK Unified Ideographs range.
+#[cfg(feature = "default-dict")]
 #[inline]
 fn is_cjk(c: char) -> bool {
     is_cjk_main(c) || is_cjk_extension(c)
 }
 
 /// RE_HAN_DEFAULT character class: CJK + ASCII alphanumeric + `+#&._%\-`
+#[cfg(test)]
 #[inline]
 fn is_han_default(c: char) -> bool {
     if is_cjk_main(c) {
@@ -230,20 +257,14 @@ fn is_han_default(c: char) -> bool {
     }
 }
 
-/// RE_HAN_CUT_ALL character class: CJK only
-#[inline]
-fn is_han_cut_all(c: char) -> bool {
-    is_cjk(c)
-}
-
 /// RE_SKIP_CUT_ALL: anything not in `[a-zA-Z0-9+#\n]`
-#[inline]
-fn is_skip_cut_all(c: char) -> bool {
-    !c.is_ascii_alphanumeric() && c != '+' && c != '#' && c != '\n'
+#[inline(always)]
+fn is_skip_cut_all_byte(b: u8) -> bool {
+    !b.is_ascii_alphanumeric() && b != b'+' && b != b'#' && b != b'\n'
 }
 
 #[inline]
-fn char_count(s: &str) -> usize {
+pub(crate) fn char_count(s: &str) -> usize {
     if s.len() >= 16 {
         bytecount::num_chars(s.as_bytes())
     } else {
@@ -252,27 +273,18 @@ fn char_count(s: &str) -> usize {
 }
 
 /// Iterator that splits text into matched/unmatched regions by a character classifier.
-/// Matched = maximal runs where `classify(c)` is true.
-/// Unmatched = everything between matched runs.
+#[cfg(test)]
 pub(crate) struct SplitByCharacterClass<'t, F> {
     text: &'t str,
     pos: usize,
     classify: F,
 }
 
+#[cfg(test)]
 impl<'t, F: Fn(char) -> bool> SplitByCharacterClass<'t, F> {
     #[inline]
     fn new(text: &'t str, classify: F) -> Self {
         SplitByCharacterClass { text, pos: 0, classify }
-    }
-
-    /// The next run, with each of its characters recorded in `chars` as
-    /// `(byte offset within the run, char)`, so later passes over the run
-    /// need not decode it again.
-    #[inline]
-    fn next_recording(&mut self, chars: &mut Vec<(u32, char)>) -> Option<SplitState<'t>> {
-        chars.clear();
-        self.advance(|offset, c| chars.push((offset as u32, c)))
     }
 
     #[inline]
@@ -305,6 +317,7 @@ impl<'t, F: Fn(char) -> bool> SplitByCharacterClass<'t, F> {
     }
 }
 
+#[cfg(test)]
 impl<'t, F: Fn(char) -> bool> Iterator for SplitByCharacterClass<'t, F> {
     type Item = SplitState<'t>;
 
@@ -313,6 +326,7 @@ impl<'t, F: Fn(char) -> bool> Iterator for SplitByCharacterClass<'t, F> {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum SplitState<'t> {
     Unmatched(&'t str),
@@ -377,47 +391,24 @@ pub struct Tag<'a> {
 #[derive(Debug, Clone, Copy)]
 struct Record {
     freq: usize,
-    /// Index into `Jieba::tags`.
+    /// Index into `DynamicDict::tags`.
     tag: u32,
 }
 
-/// Jieba segmentation
 #[derive(Clone)]
-pub struct Jieba {
+struct DynamicDict {
     records: Vec<Record>,
-    /// `ln(freq)` of each record, kept apart from `records` so the route
-    /// calculation touches a dense `f64` array rather than whole records.
     log_freqs: Vec<f64>,
-    /// Distinct POS tags; records refer to them by index. A dictionary has
-    /// only a few dozen tags, so this replaces one heap string per word.
     tags: Vec<Box<str>>,
     tag_ids: FxHashMap<Box<str>, u32>,
     trie: CharTrie,
     total: usize,
     log_total: f64,
-    hmm_model: Option<HmmModel>,
 }
 
-impl fmt::Debug for Jieba {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Jieba")
-            .field("records_len", &self.records.len())
-            .field("total_freq", &self.total)
-            .finish()
-    }
-}
-
-#[cfg(feature = "default-dict")]
-impl Default for Jieba {
-    fn default() -> Self {
-        Jieba::new()
-    }
-}
-
-impl Jieba {
-    /// Create a new instance with empty dict
-    pub fn empty() -> Self {
-        Jieba {
+impl DynamicDict {
+    fn empty() -> Self {
+        DynamicDict {
             records: Vec::new(),
             log_freqs: Vec::new(),
             tags: Vec::new(),
@@ -425,53 +416,59 @@ impl Jieba {
             trie: CharTrie::new(),
             total: 0,
             log_total: 0.0f64.ln(),
-            hmm_model: None,
         }
     }
 
-    /// Create a new instance with embed dict
-    ///
-    /// Requires `default-dict` feature to be enabled.
-    #[cfg(feature = "default-dict")]
-    pub fn new() -> Self {
-        let mut instance = Self::empty();
-        instance.load_default_dict();
-        instance
+    #[inline]
+    fn set_freq(&mut self, word_id: usize, freq: usize) {
+        self.records[word_id].freq = freq;
+        self.log_freqs[word_id] = (freq as f64).ln();
     }
 
-    /// Create a new instance with dict
-    pub fn with_dict<R: BufRead>(dict: &mut R) -> Result<Self, Error> {
-        let mut instance = Self::empty();
-        instance.load_dict(dict)?;
-        Ok(instance)
+    #[inline]
+    fn intern_tag(&mut self, tag: &str) -> u32 {
+        if let Some(&id) = self.tag_ids.get(tag) {
+            return id;
+        }
+        let id = self.tags.len() as u32;
+        self.tags.push(tag.into());
+        self.tag_ids.insert(tag.into(), id);
+        id
     }
 
-    /// Loads the default dictionary into the instance.
-    ///
-    /// This method reads the default dictionary from a predefined byte slice (`DEFAULT_DICT`)
-    /// and loads it into the current instance using the `load_dict` method.
-    ///
-    /// # Arguments
-    ///
-    /// * `&mut self` - Mutable reference to the current instance.
-    ///
-    /// Requires `default-dict` feature to be enabled.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use jieba_rs::Jieba;
-    ///
-    /// let mut instance = Jieba::empty();
-    /// instance.load_default_dict(); // Loads the default dictionary into the instance
-    /// assert!(instance.has_word("我们"), "The word '我们' should be in the dictionary after loading the default dictionary");
-    /// ```
+    #[inline]
+    fn push_record(&mut self, word: &str, freq: usize, tag: &str) {
+        let word_id = self.records.len() as i32;
+        let tag = self.intern_tag(tag);
+        self.records.push(Record { freq, tag });
+        self.log_freqs.push((freq as f64).ln());
+        self.trie.insert(word, word_id);
+    }
+
+    #[inline]
+    fn load_entry(&mut self, word: &str, freq: usize, tag: &str, check_duplicates: bool) {
+        if check_duplicates {
+            match self.trie.get(word) {
+                Some(word_id) => self.set_freq(word_id as usize, freq),
+                None => self.push_record(word, freq, tag),
+            }
+        } else {
+            self.push_record(word, freq, tag);
+        }
+    }
+
+    #[inline]
+    fn update_log_total(&mut self) {
+        self.log_total = (self.total as f64).ln();
+    }
+
+    fn finish_load(&mut self) {
+        self.total = self.records.iter().map(|n| n.freq).sum();
+        self.update_log_total();
+    }
+
     #[cfg(feature = "default-dict")]
-    pub fn load_default_dict(&mut self) {
-        // The embedded dictionary is a well-formed `word freq tag` list, so it
-        // is parsed straight from the string, with no per-line copy or UTF-8
-        // re-validation, and never checked for duplicates when it is the
-        // first thing loaded.
+    fn load_default_dict(&mut self) {
         let dict: &str = &DEFAULT_DICT;
         let check_duplicates = !self.records.is_empty();
         if !check_duplicates {
@@ -490,6 +487,182 @@ impl Jieba {
             self.load_entry(word, freq, tag, check_duplicates);
         }
         self.finish_load();
+    }
+
+    fn calc(&self, chars: &[(u32, char)], route: &mut Vec<DynRouteEntry>) {
+        let n = chars.len();
+        let end_entry = |end| DynRouteEntry {
+            prob: 0.0,
+            end,
+            word_id: NO_MATCH,
+        };
+        if n + 1 > route.len() {
+            route.resize(n + 1, end_entry(0));
+        }
+        route[n] = end_entry(n);
+
+        let logtotal = self.log_total;
+        let log1 = 0.0f64 - logtotal;
+        for idx in (0..n).rev() {
+            if let Some(ahead) = idx.checked_sub(trie::LOOKAHEAD) {
+                self.trie.prefetch_second_step(chars, ahead);
+            }
+            let mut best: Option<DynRouteEntry> = None;
+            self.trie.for_each_prefix_at(chars, idx, |end, word_id| {
+                let prob = self.log_freqs[word_id as usize] - logtotal + route[end].prob;
+                if best.is_none_or(|b| prob > b.prob || (prob == b.prob && end > b.end)) {
+                    best = Some(DynRouteEntry { prob, end, word_id });
+                }
+            });
+
+            route[idx] = best.unwrap_or_else(|| DynRouteEntry {
+                prob: log1 + route[idx + 1].prob,
+                end: idx + 1,
+                word_id: NO_MATCH,
+            });
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Dict {
+    #[cfg(feature = "default-dict")]
+    Static(Arc<StaticDict>),
+    Dynamic(Box<DynamicDict>),
+}
+
+/// Jieba segmentation
+#[derive(Clone)]
+pub struct Jieba {
+    dict: Dict,
+    hmm_model: Option<HmmModel>,
+}
+
+impl fmt::Debug for Jieba {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (records_len, total) = match &self.dict {
+            #[cfg(feature = "default-dict")]
+            Dict::Static(s) => (s.records_len, s.total),
+            Dict::Dynamic(d) => (d.records.len(), d.total),
+        };
+        f.debug_struct("Jieba")
+            .field("records_len", &records_len)
+            .field("total_freq", &total)
+            .finish()
+    }
+}
+
+#[cfg(feature = "default-dict")]
+impl Default for Jieba {
+    fn default() -> Self {
+        Jieba::new()
+    }
+}
+
+/// Emit each character of an unmatched block (grouping `\r\n`), without using scratch.
+#[inline(always)]
+fn emit_unmatched<'a>(block: &'a str, base: usize, unicode_offset: &mut usize, mut emit: impl FnMut(Token<'a>)) {
+    let bytes = block.as_bytes();
+    let len = bytes.len();
+    let block_byte_start = block.as_ptr() as usize - base;
+    let mut i = 0;
+    while i < len {
+        let b = unsafe { *bytes.get_unchecked(i) };
+        let (clen, chars) = if b < 0x80 {
+            if b == b'\r' && i + 1 < len && unsafe { *bytes.get_unchecked(i + 1) } == b'\n' {
+                (2, 2)
+            } else {
+                (1, 1)
+            }
+        } else if b < 0xE0 {
+            (2, 1)
+        } else if b < 0xF0 {
+            (3, 1)
+        } else {
+            (4, 1)
+        };
+        let word = unsafe { block.get_unchecked(i..i + clen) };
+        let byte_start = block_byte_start + i;
+        let start = *unicode_offset;
+        let end = start + chars;
+        *unicode_offset = end;
+        emit(Token {
+            word,
+            start,
+            end,
+            byte_start,
+            byte_end: byte_start + clen,
+        });
+        i += clen;
+    }
+}
+
+impl Jieba {
+    /// Create a new instance with empty dict
+    pub fn empty() -> Self {
+        Jieba {
+            dict: Dict::Dynamic(Box::new(DynamicDict::empty())),
+            hmm_model: None,
+        }
+    }
+
+    /// Create a new instance with embed dict
+    ///
+    /// Requires `default-dict` feature to be enabled.
+    #[cfg(feature = "default-dict")]
+    pub fn new() -> Self {
+        Jieba {
+            dict: Dict::Static(Arc::clone(default_static_dict())),
+            hmm_model: None,
+        }
+    }
+
+    /// Create a new instance with dict
+    pub fn with_dict<R: BufRead>(dict: &mut R) -> Result<Self, Error> {
+        let mut instance = Self::empty();
+        instance.load_dict(dict)?;
+        Ok(instance)
+    }
+
+    fn dynamic_mut(&mut self) -> &mut DynamicDict {
+        #[cfg(feature = "default-dict")]
+        if matches!(self.dict, Dict::Static(_)) {
+            let mut d = Box::new(DynamicDict::empty());
+            d.load_default_dict();
+            self.dict = Dict::Dynamic(d);
+        }
+        match &mut self.dict {
+            Dict::Dynamic(d) => d,
+            #[cfg(feature = "default-dict")]
+            Dict::Static(_) => unreachable!(),
+        }
+    }
+
+    /// Loads the default dictionary into the instance.
+    ///
+    /// Requires `default-dict` feature to be enabled.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use jieba_rs::Jieba;
+    ///
+    /// let mut instance = Jieba::empty();
+    /// instance.load_default_dict(); // Loads the default dictionary into the instance
+    /// assert!(instance.has_word("我们"), "The word '我们' should be in the dictionary after loading the default dictionary");
+    /// ```
+    #[cfg(feature = "default-dict")]
+    pub fn load_default_dict(&mut self) {
+        if matches!(self.dict, Dict::Static(_)) {
+            return;
+        }
+        if let Dict::Dynamic(d) = &self.dict
+            && d.records.is_empty()
+        {
+            self.dict = Dict::Static(Arc::clone(default_static_dict()));
+            return;
+        }
+        self.dynamic_mut().load_default_dict();
     }
 
     /// Set a custom HMM model for segmentation.
@@ -517,15 +690,6 @@ impl Jieba {
 
     /// Clears all data
     ///
-    /// This method performs the following actions:
-    /// 1. Clears the `records` list, removing all entries.
-    /// 2. Resets the dictionary trie to an empty one.
-    /// 3. Sets `total` to 0, resetting the count.
-    ///
-    /// # Arguments
-    ///
-    /// * `&mut self` - Mutable reference to the current instance.
-    ///
     /// # Examples
     ///
     /// ```
@@ -537,13 +701,7 @@ impl Jieba {
     /// assert!(!instance.has_word("我们"), "The word '我们' should not be in the dictionary after clearing the dictionary");
     /// ```
     pub fn clear(&mut self) {
-        self.records.clear();
-        self.log_freqs.clear();
-        self.tags.clear();
-        self.tag_ids.clear();
-        self.trie = CharTrie::new();
-        self.total = 0;
-        self.update_log_total();
+        self.dict = Dict::Dynamic(Box::new(DynamicDict::empty()));
     }
 
     /// Add word to dict, return `freq`
@@ -557,110 +715,39 @@ impl Jieba {
         }
         let freq = freq.unwrap_or_else(|| self.suggest_freq(word));
         let tag = tag.unwrap_or("");
+        let d = self.dynamic_mut();
 
-        match self.trie.get(word) {
+        match d.trie.get(word) {
             Some(word_id) => {
-                let old_freq = self.records[word_id as usize].freq;
-                self.set_freq(word_id as usize, freq);
-
-                self.total += freq;
-                self.total -= old_freq;
+                let old_freq = d.records[word_id as usize].freq;
+                d.set_freq(word_id as usize, freq);
+                d.total += freq;
+                d.total -= old_freq;
             }
             None => {
-                self.push_record(word, freq, tag);
-                self.total += freq;
+                d.push_record(word, freq, tag);
+                d.total += freq;
             }
         };
-        self.update_log_total();
+        d.update_log_total();
 
         freq
     }
 
-    #[inline]
-    fn set_freq(&mut self, word_id: usize, freq: usize) {
-        self.records[word_id].freq = freq;
-        self.log_freqs[word_id] = (freq as f64).ln();
-    }
-
-    #[inline]
-    fn intern_tag(&mut self, tag: &str) -> u32 {
-        if let Some(&id) = self.tag_ids.get(tag) {
-            return id;
-        }
-        let id = self.tags.len() as u32;
-        self.tags.push(tag.into());
-        self.tag_ids.insert(tag.into(), id);
-        id
-    }
-
-    /// Append a word the dictionary does not contain yet.
-    #[inline]
-    fn push_record(&mut self, word: &str, freq: usize, tag: &str) {
-        let word_id = self.records.len() as i32;
-        let tag = self.intern_tag(tag);
-        self.records.push(Record { freq, tag });
-        self.log_freqs.push((freq as f64).ln());
-        self.trie.insert(word, word_id);
-    }
-
-    /// Add one dictionary entry; with `check_duplicates` an existing word only
-    /// has its frequency replaced.
-    #[inline]
-    fn load_entry(&mut self, word: &str, freq: usize, tag: &str, check_duplicates: bool) {
-        if check_duplicates {
-            match self.trie.get(word) {
-                Some(word_id) => self.set_freq(word_id as usize, freq),
-                None => self.push_record(word, freq, tag),
-            }
-        } else {
-            self.push_record(word, freq, tag);
-        }
-    }
-
-    fn finish_load(&mut self) {
-        self.total = self.records.iter().map(|n| n.freq).sum();
-        self.update_log_total();
-    }
-
     /// Checks if a word exists in the dictionary.
-    ///
-    /// # Arguments
-    ///
-    /// * `word` - The word to check.
-    ///
-    /// # Returns
-    ///
-    /// * `bool` - Whether the word exists in the dictionary.
     pub fn has_word(&self, word: &str) -> bool {
-        self.trie.get(word).is_some()
+        match &self.dict {
+            #[cfg(feature = "default-dict")]
+            Dict::Static(s) => s.get_str(word).is_some(),
+            Dict::Dynamic(d) => d.trie.get(word).is_some(),
+        }
     }
 
     /// Loads a dictionary by adding entries to the existing dictionary rather than resetting it.
-    ///
-    /// This function reads from a `BufRead` source, parsing each line as a dictionary entry. Each entry
-    /// is expected to contain a word, its frequency, and optionally a tag.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `R`: A type that implements the `BufRead` trait, used for reading lines from the dictionary.
-    ///
-    /// # Arguments
-    ///
-    /// * `dict` - A mutable reference to a `BufRead` source containing the dictionary entries.
-    ///
-    /// # Returns
-    ///
-    /// * `Result<(), Error>` - Returns `Ok(())` if the dictionary is successfully loaded; otherwise,
-    ///   returns an error describing what went wrong.
-    ///
-    /// # Errors
-    ///
-    /// This function will return an error if:
-    /// * There is an issue reading from the provided `BufRead` source.
-    /// * A line in the dictionary file contains invalid frequency data (not a valid integer).
     pub fn load_dict<R: BufRead>(&mut self, dict: &mut R) -> Result<(), Error> {
+        let d = self.dynamic_mut();
         let mut buf = String::new();
-        self.total = 0;
+        d.total = 0;
 
         let mut line_no = 0;
         while dict.read_line(&mut buf)? > 0 {
@@ -679,31 +766,38 @@ impl Jieba {
                         })
                         .unwrap_or(Ok(0))?;
                     let tag = iter.next().unwrap_or("");
-                    self.load_entry(word, freq, tag, true);
+                    d.load_entry(word, freq, tag, true);
                 }
             }
             buf.clear();
         }
-        self.finish_load();
+        d.finish_load();
 
         Ok(())
     }
 
-    #[inline]
-    fn update_log_total(&mut self) {
-        self.log_total = (self.total as f64).ln();
+    fn log_total(&self) -> f64 {
+        match &self.dict {
+            #[cfg(feature = "default-dict")]
+            Dict::Static(s) => s.log_total,
+            Dict::Dynamic(d) => d.log_total,
+        }
     }
 
     fn get_word_freq(&self, word: &str, default: usize) -> usize {
-        match self.trie.get(word) {
-            Some(word_id) => self.records[word_id as usize].freq,
-            None => default,
+        match &self.dict {
+            #[cfg(feature = "default-dict")]
+            Dict::Static(s) => s.get_word_freq(word, default),
+            Dict::Dynamic(d) => match d.trie.get(word) {
+                Some(word_id) => d.records[word_id as usize].freq,
+                None => default,
+            },
         }
     }
 
     /// Suggest word frequency to force the characters in a word to be joined or split.
     pub fn suggest_freq(&self, segment: &str) -> usize {
-        let logtotal = self.log_total;
+        let logtotal = self.log_total();
         let logfreq = self.cut(segment, false).iter().fold(0f64, |freq, token| {
             freq + (self.get_word_freq(token.word, 1) as f64).ln() - logtotal
         });
@@ -713,216 +807,11 @@ impl Jieba {
     /// Byte offset of character `idx` of `block`, or the block's length
     /// for the index past its last character.
     #[inline(always)]
-    fn byte_at(block: &str, chars: &[(u32, char)], idx: usize) -> usize {
+    fn byte_at_full(block: &str, chars: &[(u32, char)], idx: usize) -> usize {
         chars.get(idx).map_or(block.len(), |&(offset, _)| offset as usize)
     }
 
-    /// Find the best segmentation of a block, leaving in `route` the step to
-    /// take from every character. The block's dictionary words come straight
-    /// from the trie, which is walked from the last character to the first
-    /// so that every step a word leads to is already scored.
-    fn calc(&self, chars: &[(u32, char)], route: &mut Vec<RouteEntry>) {
-        let n = chars.len();
-
-        // Every entry read below is either written first (the loop runs from
-        // the end) or is the sentinel at `n`, so stale contents from a
-        // previous block are never observed and need not be cleared.
-        let end_entry = |end| RouteEntry {
-            prob: 0.0,
-            end,
-            word_id: NO_MATCH,
-        };
-        if n + 1 > route.len() {
-            route.resize(n + 1, end_entry(0));
-        }
-        route[n] = end_entry(n);
-
-        let logtotal = self.log_total;
-        let log1 = 0.0f64 - logtotal; // ln(1) - logtotal, for a character not in the dictionary
-        for idx in (0..n).rev() {
-            if let Some(ahead) = idx.checked_sub(trie::LOOKAHEAD) {
-                self.trie.prefetch_second_step(chars, ahead);
-            }
-            // Words come shortest first, so on a tie the longer one wins.
-            let mut best: Option<RouteEntry> = None;
-            self.trie.for_each_prefix_at(chars, idx, |end, word_id| {
-                let prob = self.log_freqs[word_id as usize] - logtotal + route[end].prob;
-                if best.is_none_or(|b| prob > b.prob || (prob == b.prob && end > b.end)) {
-                    best = Some(RouteEntry { prob, end, word_id });
-                }
-            });
-
-            route[idx] = best.unwrap_or_else(|| RouteEntry {
-                prob: log1 + route[idx + 1].prob,
-                end: idx + 1,
-                word_id: NO_MATCH,
-            });
-        }
-    }
-
-    /// Push every dictionary word of `block` as a token, in position order.
-    fn cut_all_tokens<'a>(
-        &self,
-        block: &'a str,
-        chars: &[(u32, char)],
-        base: usize,
-        block_unicode_start: usize,
-        tokens: &mut Vec<Token<'a>>,
-    ) {
-        // The trie walk visits the words in output order, so the tokens
-        // come straight from it.
-        let byte_offset_in_sentence = block.as_ptr() as usize - base;
-        self.trie.for_each_prefix_at_every_char(chars, |idx, end, _| {
-            let byte_start = chars[idx].0 as usize;
-            let word = &block[byte_start..Self::byte_at(block, chars, end)];
-            let bs = byte_offset_in_sentence + byte_start;
-            tokens.push(Token {
-                word,
-                start: block_unicode_start + idx,
-                end: block_unicode_start + end,
-                byte_start: bs,
-                byte_end: bs + word.len(),
-            });
-        });
-    }
-
-    /// Emit the word spanning characters `x..y` of `block` with `word_id`.
     #[inline(always)]
-    fn emit_span<'a>(
-        block: &'a str,
-        chars: &[(u32, char)],
-        x: usize,
-        y: usize,
-        word_id: i32,
-        words: &mut impl FnMut(&'a str, i32, usize, usize),
-    ) {
-        let word = &block[Self::byte_at(block, chars, x)..Self::byte_at(block, chars, y)];
-        words(word, word_id, y - x, x);
-    }
-
-    /// Segment `block` and emit its words. What the best route leaves as
-    /// single characters is joined: a run of ASCII alphanumerics into one
-    /// word, and with `HMM` any other run through `cut_unjoined_run`.
-    fn cut_route<'a, const HMM: bool>(
-        &self,
-        block: &'a str,
-        chars: &[(u32, char)],
-        words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut Vec<RouteEntry>,
-        hmm_context: &mut hmm::HmmContext,
-    ) {
-        self.calc(chars, route);
-        let n = chars.len();
-        let mut x = 0;
-        let mut left: Option<usize> = None;
-
-        while x < n {
-            let RouteEntry { end: y, word_id, .. } = route[x];
-
-            if y - x == 1 && (HMM || chars[x].1.is_ascii_alphanumeric()) {
-                if left.is_none() {
-                    left = Some(x);
-                }
-            } else {
-                if let Some(start) = left {
-                    self.cut_run::<HMM>(block, chars, route, start, x, words, hmm_context);
-                    left = None;
-                }
-                Self::emit_span(block, chars, x, y, word_id, words);
-            }
-            x = y;
-        }
-
-        if let Some(start) = left {
-            self.cut_run::<HMM>(block, chars, route, start, n, words, hmm_context);
-        }
-    }
-
-    /// Emit the run of single characters the route left unjoined at
-    /// characters `x..y` of `block`: without `HMM` it is a run of ASCII
-    /// alphanumerics and becomes one word, whose id is known only when it
-    /// is a single character the route looked up.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn cut_run<'a, const HMM: bool>(
-        &self,
-        block: &'a str,
-        chars: &[(u32, char)],
-        route: &[RouteEntry],
-        x: usize,
-        y: usize,
-        words: &mut impl FnMut(&'a str, i32, usize, usize),
-        hmm_context: &mut hmm::HmmContext,
-    ) {
-        if HMM {
-            self.cut_unjoined_run(block, chars, route, x, y, words, hmm_context);
-        } else {
-            let id = if y - x == 1 { route[x].word_id } else { NO_MATCH };
-            Self::emit_span(block, chars, x, y, id, words);
-        }
-    }
-
-    /// Emit the run of single characters the route left unjoined at
-    /// characters `x..y` of `block`: as one word if it is in the
-    /// dictionary, through the HMM if not.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn cut_unjoined_run<'a>(
-        &self,
-        block: &'a str,
-        chars: &[(u32, char)],
-        route: &[RouteEntry],
-        x: usize,
-        y: usize,
-        words: &mut impl FnMut(&'a str, i32, usize, usize),
-        hmm_context: &mut hmm::HmmContext,
-    ) {
-        if y - x == 1 {
-            Self::emit_span(block, chars, x, y, route[x].word_id, words);
-            return;
-        }
-        if self.trie.get_chars(chars[x..y].iter().map(|&(_, c)| c)).is_none() {
-            self.hmm_cut(block, chars, x, y, words, hmm_context);
-        } else {
-            // Each character is a route step of its own, so its id is known.
-            let mut x = x;
-            while x < y {
-                let RouteEntry { end: next, word_id, .. } = route[x];
-                Self::emit_span(block, chars, x, next, word_id, words);
-                x = next;
-            }
-        }
-    }
-
-    /// Cut characters `x..y` of `block` with the HMM.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn hmm_cut<'a>(
-        &self,
-        block: &'a str,
-        chars: &[(u32, char)],
-        x: usize,
-        y: usize,
-        words: &mut impl FnMut(&'a str, i32, usize, usize),
-        hmm_context: &mut hmm::HmmContext,
-    ) {
-        let run = &chars[x..y];
-        let mut x = x;
-        let mut words = |word: &'a str| {
-            let count = char_count(word);
-            words(word, NO_MATCH, count, x);
-            x += count;
-        };
-        if let Some(ref model) = self.hmm_model {
-            hmm::cut_with_allocated_memory(block, run, &mut words, model, hmm_context);
-        } else {
-            hmm::cut_with_allocated_memory(block, run, &mut words, &hmm::builtin_hmm(), hmm_context);
-        }
-    }
-
-    /// Create a Token for a word of `char_count` characters, advancing the
-    /// tracked unicode offset past it.
-    #[inline]
     fn make_token_incremental<'a>(
         word: &'a str,
         base: usize,
@@ -934,71 +823,900 @@ impl Jieba {
         let byte_start = ptr - base;
         let byte_end = byte_start + word.len();
         let start = *unicode_offset;
-        *unicode_offset = start + char_count;
+        let end = start + char_count;
+        *unicode_offset = end;
         Token {
             word,
             start,
-            end: *unicode_offset,
+            end,
             byte_start,
             byte_end,
         }
     }
 
+    /// Cut a pure 3-byte BMP run `chars[x..y]` with the HMM.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn hmm_cut_pure3<'a>(
+        &self,
+        block: &'a str,
+        chars: &[u16],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        let mut pos = x;
+        let mut sink = |word: &'a str, count: usize| {
+            words(word, NO_MATCH, count, pos);
+            pos += count;
+        };
+        if let Some(ref model) = self.hmm_model {
+            hmm::cut_u16_pure3(block, &chars[x..y], x * 3, &mut sink, model, hmm_context);
+        } else {
+            hmm::cut_u16_pure3(block, &chars[x..y], x * 3, &mut sink, &hmm::builtin_hmm(), hmm_context);
+        }
+    }
+
+    /// Cut a BMP run `chars[x..y]` with explicit byte `offsets` with the HMM.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn hmm_cut_bmp<'a>(
+        &self,
+        block: &'a str,
+        chars: &[u16],
+        offsets: &[u32],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        let run_end = offsets.get(y).map_or(block.len(), |&o| o as usize);
+        let mut pos = x;
+        let mut sink = |word: &'a str, count: usize| {
+            words(word, NO_MATCH, count, pos);
+            pos += count;
+        };
+        if let Some(ref model) = self.hmm_model {
+            hmm::cut_u16_offsets(
+                block,
+                &chars[x..y],
+                &offsets[x..y],
+                run_end,
+                &mut sink,
+                model,
+                hmm_context,
+            );
+        } else {
+            hmm::cut_u16_offsets(
+                block,
+                &chars[x..y],
+                &offsets[x..y],
+                run_end,
+                &mut sink,
+                &hmm::builtin_hmm(),
+                hmm_context,
+            );
+        }
+    }
+
+    /// Cut general `(u32, char)` run `chars[x..y]` with the HMM.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn hmm_cut_full<'a>(
+        &self,
+        block: &'a str,
+        chars: &[(u32, char)],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        let run = &chars[x..y];
+        let mut pos = x;
+        let mut sink = |word: &'a str, count: usize| {
+            words(word, NO_MATCH, count, pos);
+            pos += count;
+        };
+        if let Some(ref model) = self.hmm_model {
+            hmm::cut_with_allocated_memory(block, run, &mut sink, model, hmm_context);
+        } else {
+            hmm::cut_with_allocated_memory(block, run, &mut sink, &hmm::builtin_hmm(), hmm_context);
+        }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn tag_hint(tag: u8) -> i32 {
+        if tag == NO_TAG { NO_MATCH } else { tag as i32 }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn ensure_static_route(route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>, n: usize) {
+        if n + 1 > route.len() {
+            route.resize(n + 1, std::mem::MaybeUninit::uninit());
+        }
+    }
+
+    /// Segment a pure 3-byte CJK block using `StaticDict` into a pre-sized `route` slice.
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_route_static_pure3_slice<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        route: &mut [std::mem::MaybeUninit<StaticRouteEntry>],
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        let route = sd.calc_route_u16_slice::<true>(chars, route);
+        let n = chars.len();
+        let mut x = 0;
+
+        if !HMM {
+            while x < n {
+                let entry = unsafe { *route.get_unchecked(x) };
+                let y = entry.end();
+                let word = unsafe { block.get_unchecked(x * 3..y * 3) };
+                words(word, Self::tag_hint(entry.tag_id()), y - x, x);
+                x = y;
+            }
+            return;
+        }
+
+        let mut left: Option<usize> = None;
+        while x < n {
+            let entry = unsafe { *route.get_unchecked(x) };
+            let y = entry.end();
+            if y - x == 1 {
+                if left.is_none() {
+                    left = Some(x);
+                }
+            } else {
+                if let Some(start) = left {
+                    self.cut_unjoined_static_pure3(sd, block, chars, route, start, x, words, hmm_context);
+                    left = None;
+                }
+                let word = unsafe { block.get_unchecked(x * 3..y * 3) };
+                words(word, Self::tag_hint(entry.tag_id()), y - x, x);
+            }
+            x = y;
+        }
+        if let Some(start) = left {
+            self.cut_unjoined_static_pure3(sd, block, chars, route, start, n, words, hmm_context);
+        }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_route_static_pure3<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        Self::ensure_static_route(route, chars.len());
+        self.cut_route_static_pure3_slice::<HMM>(sd, block, chars, words, route, hmm_context);
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_unjoined_static_pure3<'a>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        route: &[StaticRouteEntry],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        if y - x == 1 {
+            let tag = unsafe { route.get_unchecked(x).tag_id() };
+            let word = unsafe { block.get_unchecked(x * 3..y * 3) };
+            words(word, Self::tag_hint(tag), 1, x);
+            return;
+        }
+        if !sd.contains_u16(&chars[x..y]) {
+            self.hmm_cut_pure3(block, chars, x, y, words, hmm_context);
+        } else {
+            for pos in x..y {
+                let tag = unsafe { route.get_unchecked(pos).tag_id() };
+                let word = unsafe { block.get_unchecked(pos * 3..(pos + 1) * 3) };
+                words(word, Self::tag_hint(tag), 1, pos);
+            }
+        }
+    }
+
+    /// Segment a BMP block with explicit byte offsets using `StaticDict` into a pre-sized `route` slice.
+    #[cfg(feature = "default-dict")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_route_static_bmp_slice<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        offsets: &[u32],
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        route: &mut [std::mem::MaybeUninit<StaticRouteEntry>],
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        let route = sd.calc_route_u16_slice::<false>(chars, route);
+        let n = chars.len();
+        let byte_at = |idx: usize| offsets.get(idx).map_or(block.len(), |&o| o as usize);
+        let mut x = 0;
+        let mut left: Option<usize> = None;
+
+        while x < n {
+            let entry = unsafe { *route.get_unchecked(x) };
+            let y = entry.end();
+            let c = chars[x];
+            let is_ascii_alnum = c < 128 && (c as u8).is_ascii_alphanumeric();
+
+            if y - x == 1 && (HMM || is_ascii_alnum) {
+                if left.is_none() {
+                    left = Some(x);
+                }
+            } else {
+                if let Some(start) = left {
+                    self.cut_run_static_bmp::<HMM>(sd, block, chars, offsets, route, start, x, words, hmm_context);
+                    left = None;
+                }
+                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(entry.tag_id()), y - x, x);
+            }
+            x = y;
+        }
+        if let Some(start) = left {
+            self.cut_run_static_bmp::<HMM>(sd, block, chars, offsets, route, start, n, words, hmm_context);
+        }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_route_static_bmp<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        offsets: &[u32],
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        Self::ensure_static_route(route, chars.len());
+        self.cut_route_static_bmp_slice::<HMM>(sd, block, chars, offsets, words, route, hmm_context);
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_run_static_bmp<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        offsets: &[u32],
+        route: &[StaticRouteEntry],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        let byte_at = |idx: usize| offsets.get(idx).map_or(block.len(), |&o| o as usize);
+        if HMM {
+            if y - x == 1 {
+                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(route[x].tag_id()), 1, x);
+            } else if !sd.contains_u16(&chars[x..y]) {
+                self.hmm_cut_bmp(block, chars, offsets, x, y, words, hmm_context);
+            } else {
+                for pos in x..y {
+                    let hint = Self::tag_hint(route[pos].tag_id());
+                    words(&block[byte_at(pos)..byte_at(pos + 1)], hint, 1, pos);
+                }
+            }
+        } else {
+            let hint = if y - x == 1 {
+                Self::tag_hint(route[x].tag_id())
+            } else {
+                NO_MATCH
+            };
+            words(&block[byte_at(x)..byte_at(y)], hint, y - x, x);
+        }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_run_static_non_bmp<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[(u32, char)],
+        mapped: &[u16],
+        route: &[StaticRouteEntry],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        if HMM {
+            if y - x == 1 {
+                let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+                words(w, Self::tag_hint(route[x].tag_id()), 1, x);
+            } else if !sd.contains_u16(&mapped[x..y]) {
+                self.hmm_cut_full(block, chars, x, y, words, hmm_context);
+            } else {
+                for pos in x..y {
+                    let w = &block[Self::byte_at_full(block, chars, pos)..Self::byte_at_full(block, chars, pos + 1)];
+                    words(w, Self::tag_hint(route[pos].tag_id()), 1, pos);
+                }
+            }
+        } else {
+            let hint = if y - x == 1 {
+                Self::tag_hint(route[x].tag_id())
+            } else {
+                NO_MATCH
+            };
+            let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+            words(w, hint, y - x, x);
+        }
+    }
+
+    /// Segment a block containing non-BMP characters using `StaticDict` (rare fallback).
+    #[cfg(feature = "default-dict")]
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_route_static_non_bmp<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[(u32, char)],
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        // StaticDict contains 0 non-BMP characters, so any non-BMP char is OOV
+        // and cannot be part of any dictionary word. Map non-BMP to 0xFFFF sentinel.
+        let mapped: Vec<u16> = chars
+            .iter()
+            .map(|&(_, c)| if (c as u32) < 0x1_0000 { c as u16 } else { 0xFFFF })
+            .collect();
+        let route = sd.calc_route_u16(&mapped, route);
+        let n = chars.len();
+        let mut x = 0;
+        let mut left: Option<usize> = None;
+
+        while x < n {
+            let entry = route[x];
+            let y = entry.end();
+            if y - x == 1 && (HMM || chars[x].1.is_ascii_alphanumeric()) {
+                if left.is_none() {
+                    left = Some(x);
+                }
+            } else {
+                if let Some(start) = left {
+                    self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, route, start, x, words, hmm_context);
+                    left = None;
+                }
+                let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+                words(w, Self::tag_hint(entry.tag_id()), y - x, x);
+            }
+            x = y;
+        }
+        if let Some(start) = left {
+            self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, route, start, n, words, hmm_context);
+        }
+    }
+
+    /// Segment a block using `DynamicDict`.
+    #[allow(clippy::too_many_arguments)]
+    fn cut_route_dyn<'a, const HMM: bool>(
+        &self,
+        dd: &DynamicDict,
+        block: &'a str,
+        chars: &[(u32, char)],
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        route: &mut Vec<DynRouteEntry>,
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        dd.calc(chars, route);
+        let n = chars.len();
+        let mut x = 0;
+        let mut left: Option<usize> = None;
+
+        while x < n {
+            let DynRouteEntry { end: y, word_id, .. } = route[x];
+
+            if y - x == 1 && (HMM || chars[x].1.is_ascii_alphanumeric()) {
+                if left.is_none() {
+                    left = Some(x);
+                }
+            } else {
+                if let Some(start) = left {
+                    self.cut_run_dyn::<HMM>(dd, block, chars, route, start, x, words, hmm_context);
+                    left = None;
+                }
+                let word = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+                words(word, word_id, y - x, x);
+            }
+            x = y;
+        }
+
+        if let Some(start) = left {
+            self.cut_run_dyn::<HMM>(dd, block, chars, route, start, n, words, hmm_context);
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn cut_run_dyn<'a, const HMM: bool>(
+        &self,
+        dd: &DynamicDict,
+        block: &'a str,
+        chars: &[(u32, char)],
+        route: &[DynRouteEntry],
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        hmm_context: &mut hmm::HmmContext,
+    ) {
+        if HMM {
+            if y - x == 1 {
+                let word = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+                words(word, route[x].word_id, 1, x);
+            } else if dd.trie.get_chars(chars[x..y].iter().map(|&(_, c)| c)).is_none() {
+                self.hmm_cut_full(block, chars, x, y, words, hmm_context);
+            } else {
+                let mut pos = x;
+                while pos < y {
+                    let DynRouteEntry { end: next, word_id, .. } = route[pos];
+                    let word = &block[Self::byte_at_full(block, chars, pos)..Self::byte_at_full(block, chars, next)];
+                    words(word, word_id, next - pos, pos);
+                    pos = next;
+                }
+            }
+        } else {
+            let id = if y - x == 1 { route[x].word_id } else { NO_MATCH };
+            let word = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
+            words(word, id, y - x, x);
+        }
+    }
+
     /// Segment `sentence` and hand each token to `emit` in order, along with
-    /// its dictionary id when the segmentation looked the word up
-    /// (`NO_MATCH` otherwise, which does not mean the word is unknown) and,
-    /// for a token cut from a dictionary block, where it sits in that block.
-    fn cut_each<'a>(&self, sentence: &'a str, hmm: bool, mut emit: impl FnMut(Token<'a>, i32, Option<BlockRef<'_>>)) {
+    /// a tag/word hint (`NO_MATCH` if not matched during route calc) and an
+    /// optional `BlockRef` into the decoded block characters.
+    pub(crate) fn cut_each<'a>(
+        &self,
+        sentence: &'a str,
+        hmm: bool,
+        #[cfg_attr(not(feature = "default-dict"), allow(unused_mut))] mut emit: impl FnMut(
+            Token<'a>,
+            i32,
+            Option<BlockRef<'_>>,
+        ),
+    ) {
+        const STACK_LIMIT: usize = 256;
         let base = sentence.as_ptr() as usize;
+        #[cfg_attr(not(feature = "default-dict"), allow(unused_mut))]
         let mut unicode_offset = 0;
 
+        // Stack-allocated fast path for short inputs (<= 256 bytes): avoids TLS
+        // `pthread_getspecific`, `RefCell`, `Vec` capacity checks, and `release_if_huge`.
+        if sentence.len() <= STACK_LIMIT {
+            match &self.dict {
+                #[cfg(feature = "default-dict")]
+                Dict::Static(sd) => {
+                    use std::mem::MaybeUninit;
+                    let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
+                    let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
+                    let mut route_uninit = [MaybeUninit::<StaticRouteEntry>::uninit(); STACK_LIMIT + 1];
+                    let mut hmm_context = hmm::HmmContext::default();
+                    let mut splitter = FastSplitter::<true>::new(sentence);
+
+                    loop {
+                        match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
+                            Ok(None) => return,
+                            Err(()) => {
+                                let rest = &sentence[splitter.pos_bytes()..];
+                                self.cut_each_tls(rest, base, unicode_offset, hmm, emit);
+                                return;
+                            }
+                            Ok(Some((FastBlock::Matched(block, BlockKind::Pure3Byte), n))) => {
+                                // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
+                                let chars =
+                                    unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                                let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                    emit(
+                                        Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                                        hint,
+                                        Some(BlockRef::Pure3Byte { chars, start }),
+                                    );
+                                };
+                                if hmm {
+                                    self.cut_route_static_pure3_slice::<true>(
+                                        sd,
+                                        block,
+                                        chars,
+                                        &mut sink,
+                                        &mut route_uninit[..=n],
+                                        &mut hmm_context,
+                                    );
+                                } else {
+                                    self.cut_route_static_pure3_slice::<false>(
+                                        sd,
+                                        block,
+                                        chars,
+                                        &mut sink,
+                                        &mut route_uninit[..=n],
+                                        &mut hmm_context,
+                                    );
+                                }
+                            }
+                            Ok(Some((FastBlock::Matched(block, BlockKind::Bmp { has_ascii }), n))) => {
+                                // SAFETY: `next_block_stack` initialized `chars_uninit[..n]` and `offsets_uninit[..n]`.
+                                let chars =
+                                    unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                                let offsets =
+                                    unsafe { std::slice::from_raw_parts(offsets_uninit.as_ptr() as *const u32, n) };
+                                let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                    emit(
+                                        Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                                        hint,
+                                        Some(BlockRef::Bmp {
+                                            chars,
+                                            offsets,
+                                            has_ascii,
+                                            start,
+                                        }),
+                                    );
+                                };
+                                if hmm {
+                                    self.cut_route_static_bmp_slice::<true>(
+                                        sd,
+                                        block,
+                                        chars,
+                                        offsets,
+                                        &mut sink,
+                                        &mut route_uninit[..=n],
+                                        &mut hmm_context,
+                                    );
+                                } else {
+                                    self.cut_route_static_bmp_slice::<false>(
+                                        sd,
+                                        block,
+                                        chars,
+                                        offsets,
+                                        &mut sink,
+                                        &mut route_uninit[..=n],
+                                        &mut hmm_context,
+                                    );
+                                }
+                            }
+                            Ok(Some((FastBlock::Matched(_, BlockKind::NonBmp), _))) => unreachable!(),
+                            Ok(Some((FastBlock::Unmatched(block), _))) => {
+                                emit_unmatched(block, base, &mut unicode_offset, |token| {
+                                    emit(token, NO_MATCH, None);
+                                });
+                            }
+                        }
+                    }
+                }
+                Dict::Dynamic(dd) if dd.records.is_empty() && hmm => {
+                    self.cut_each_empty_hmm_stack(sentence, base, emit);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        self.cut_each_tls(sentence, base, unicode_offset, hmm, emit);
+    }
+
+    #[inline(never)]
+    fn cut_each_empty_hmm_stack<'a>(
+        &self,
+        sentence: &'a str,
+        base: usize,
+        mut emit: impl FnMut(Token<'a>, i32, Option<BlockRef<'_>>),
+    ) {
+        use std::mem::MaybeUninit;
+        const STACK_LIMIT: usize = 256;
+        let mut unicode_offset = 0;
+        let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
+        let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
+        let mut hmm_context = hmm::HmmContext::default();
+        let mut splitter = FastSplitter::<true>::new(sentence);
+        loop {
+            match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
+                Ok(None) => return,
+                Err(()) => {
+                    let rest = &sentence[splitter.pos_bytes()..];
+                    self.cut_each_tls(rest, base, unicode_offset, true, emit);
+                    return;
+                }
+                Ok(Some((FastBlock::Matched(block, BlockKind::Pure3Byte), n))) => {
+                    // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
+                    let chars = unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                        emit(
+                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                            hint,
+                            Some(BlockRef::Pure3Byte { chars, start }),
+                        );
+                    };
+                    if n == 1 {
+                        sink(block, NO_MATCH, 1, 0);
+                    } else {
+                        self.hmm_cut_pure3(block, chars, 0, n, &mut sink, &mut hmm_context);
+                    }
+                }
+                Ok(Some((FastBlock::Matched(block, BlockKind::Bmp { has_ascii }), n))) => {
+                    // SAFETY: `next_block_stack` initialized `chars_uninit[..n]` and `offsets_uninit[..n]`.
+                    let chars = unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                    let offsets = unsafe { std::slice::from_raw_parts(offsets_uninit.as_ptr() as *const u32, n) };
+                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                        emit(
+                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                            hint,
+                            Some(BlockRef::Bmp {
+                                chars,
+                                offsets,
+                                has_ascii,
+                                start,
+                            }),
+                        );
+                    };
+                    if n == 1 {
+                        sink(block, NO_MATCH, 1, 0);
+                    } else {
+                        self.hmm_cut_bmp(block, chars, offsets, 0, n, &mut sink, &mut hmm_context);
+                    }
+                }
+                Ok(Some((FastBlock::Matched(_, BlockKind::NonBmp), _))) => unreachable!(),
+                Ok(Some((FastBlock::Unmatched(block), _))) => {
+                    emit_unmatched(block, base, &mut unicode_offset, |token| {
+                        emit(token, NO_MATCH, None);
+                    });
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn cut_each_tls<'a>(
+        &self,
+        sentence: &'a str,
+        base: usize,
+        mut unicode_offset: usize,
+        hmm: bool,
+        mut emit: impl FnMut(Token<'a>, i32, Option<BlockRef<'_>>),
+    ) {
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             let Scratch {
-                route,
-                chars,
+                #[cfg(feature = "default-dict")]
+                route_static,
+                route_dyn,
+                buf,
                 hmm: hmm_context,
             } = &mut *scratch;
-            let mut splitter = SplitByCharacterClass::new(sentence, is_han_default);
+            let mut splitter = FastSplitter::<true>::new(sentence);
 
-            while let Some(state) = splitter.next_recording(chars) {
-                match state {
-                    SplitState::Matched(block) => {
-                        assert!(!block.is_empty());
-
-                        let chars: &[(u32, char)] = chars;
-                        let mut sink = |word: &'a str, word_id: i32, char_count: usize, start: usize| {
-                            emit(
-                                Self::make_token_incremental(word, base, &mut unicode_offset, char_count),
-                                word_id,
-                                Some(BlockRef { chars, start }),
-                            );
-                        };
-                        if hmm {
-                            self.cut_route::<true>(block, chars, &mut sink, route, hmm_context);
-                        } else {
-                            self.cut_route::<false>(block, chars, &mut sink, route, hmm_context);
+            while let Some(fb) = splitter.next_block(buf) {
+                match fb {
+                    FastBlock::Matched(block, kind) => {
+                        match &self.dict {
+                            #[cfg(feature = "default-dict")]
+                            Dict::Static(sd) => match kind {
+                                BlockKind::Pure3Byte => {
+                                    let chars: &[u16] = &buf.chars_u16;
+                                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                        emit(
+                                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                                            hint,
+                                            Some(BlockRef::Pure3Byte { chars, start }),
+                                        );
+                                    };
+                                    if hmm {
+                                        self.cut_route_static_pure3::<true>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            &mut sink,
+                                            route_static,
+                                            hmm_context,
+                                        );
+                                    } else {
+                                        self.cut_route_static_pure3::<false>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            &mut sink,
+                                            route_static,
+                                            hmm_context,
+                                        );
+                                    }
+                                }
+                                BlockKind::Bmp { has_ascii } => {
+                                    let chars: &[u16] = &buf.chars_u16;
+                                    let offsets: &[u32] = &buf.offsets;
+                                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                        emit(
+                                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                                            hint,
+                                            Some(BlockRef::Bmp {
+                                                chars,
+                                                offsets,
+                                                has_ascii,
+                                                start,
+                                            }),
+                                        );
+                                    };
+                                    if hmm {
+                                        self.cut_route_static_bmp::<true>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            offsets,
+                                            &mut sink,
+                                            route_static,
+                                            hmm_context,
+                                        );
+                                    } else {
+                                        self.cut_route_static_bmp::<false>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            offsets,
+                                            &mut sink,
+                                            route_static,
+                                            hmm_context,
+                                        );
+                                    }
+                                }
+                                BlockKind::NonBmp => {
+                                    let chars: &[(u32, char)] = &buf.chars_full;
+                                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                        emit(
+                                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                                            hint,
+                                            Some(BlockRef::NonBmp { chars, start }),
+                                        );
+                                    };
+                                    if hmm {
+                                        self.cut_route_static_non_bmp::<true>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            &mut sink,
+                                            route_static,
+                                            hmm_context,
+                                        );
+                                    } else {
+                                        self.cut_route_static_non_bmp::<false>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            &mut sink,
+                                            route_static,
+                                            hmm_context,
+                                        );
+                                    }
+                                }
+                            },
+                            Dict::Dynamic(dd) => {
+                                // Fast path: empty dictionary with HMM enabled (e.g. `Jieba::empty().cut(s, true)`).
+                                // Every character is OOV so the route is all single characters; skip `calc()` and trie lookups!
+                                if dd.records.is_empty() && hmm {
+                                    match kind {
+                                        BlockKind::Pure3Byte => {
+                                            let chars: &[u16] = &buf.chars_u16;
+                                            let n = chars.len();
+                                            let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                                emit(
+                                                    Self::make_token_incremental(
+                                                        word,
+                                                        base,
+                                                        &mut unicode_offset,
+                                                        count,
+                                                    ),
+                                                    hint,
+                                                    Some(BlockRef::Pure3Byte { chars, start }),
+                                                );
+                                            };
+                                            if n == 1 {
+                                                sink(block, NO_MATCH, 1, 0);
+                                            } else {
+                                                self.hmm_cut_pure3(block, chars, 0, n, &mut sink, hmm_context);
+                                            }
+                                        }
+                                        BlockKind::Bmp { has_ascii } => {
+                                            let chars: &[u16] = &buf.chars_u16;
+                                            let offsets: &[u32] = &buf.offsets;
+                                            let n = chars.len();
+                                            let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                                emit(
+                                                    Self::make_token_incremental(
+                                                        word,
+                                                        base,
+                                                        &mut unicode_offset,
+                                                        count,
+                                                    ),
+                                                    hint,
+                                                    Some(BlockRef::Bmp {
+                                                        chars,
+                                                        offsets,
+                                                        has_ascii,
+                                                        start,
+                                                    }),
+                                                );
+                                            };
+                                            if n == 1 {
+                                                sink(block, NO_MATCH, 1, 0);
+                                            } else {
+                                                self.hmm_cut_bmp(block, chars, offsets, 0, n, &mut sink, hmm_context);
+                                            }
+                                        }
+                                        BlockKind::NonBmp => {
+                                            let chars: &[(u32, char)] = &buf.chars_full;
+                                            let n = chars.len();
+                                            let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                                emit(
+                                                    Self::make_token_incremental(
+                                                        word,
+                                                        base,
+                                                        &mut unicode_offset,
+                                                        count,
+                                                    ),
+                                                    hint,
+                                                    Some(BlockRef::NonBmp { chars, start }),
+                                                );
+                                            };
+                                            if n == 1 {
+                                                sink(block, NO_MATCH, 1, 0);
+                                            } else {
+                                                self.hmm_cut_full(block, chars, 0, n, &mut sink, hmm_context);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    buf.ensure_chars_full(kind);
+                                    let chars: &[(u32, char)] = &buf.chars_full;
+                                    let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
+                                        emit(
+                                            Self::make_token_incremental(word, base, &mut unicode_offset, count),
+                                            hint,
+                                            Some(BlockRef::NonBmp { chars, start }),
+                                        );
+                                    };
+                                    if hmm {
+                                        self.cut_route_dyn::<true>(dd, block, chars, &mut sink, route_dyn, hmm_context);
+                                    } else {
+                                        self.cut_route_dyn::<false>(
+                                            dd,
+                                            block,
+                                            chars,
+                                            &mut sink,
+                                            route_dyn,
+                                            hmm_context,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
-                    SplitState::Unmatched(block) => {
-                        assert!(!block.is_empty());
-
-                        let mut i = 0;
-                        while let Some(&(offset, c)) = chars.get(i) {
-                            let offset = offset as usize;
-                            // Group \r\n as a single token, otherwise emit each char
-                            let (word, count) = if c == '\r' && matches!(chars.get(i + 1), Some(&(_, '\n'))) {
-                                (&block[offset..offset + 2], 2)
-                            } else {
-                                (&block[offset..offset + c.len_utf8()], 1)
-                            };
-                            i += count;
-                            emit(
-                                Self::make_token_incremental(word, base, &mut unicode_offset, count),
-                                NO_MATCH,
-                                None,
-                            );
-                        }
+                    FastBlock::Unmatched(block) => {
+                        emit_unmatched(block, base, &mut unicode_offset, |token| {
+                            emit(token, NO_MATCH, None);
+                        });
                     }
                 }
             }
@@ -1007,142 +1725,457 @@ impl Jieba {
     }
 
     /// Cut the input text
-    ///
-    /// ## Params
-    ///
-    /// `sentence`: input text
-    ///
-    /// `hmm`: enable HMM or not
     pub fn cut<'a>(&self, sentence: &'a str, hmm: bool) -> Vec<Token<'a>> {
         let mut tokens = Vec::with_capacity(output_capacity(sentence));
         self.cut_each(sentence, hmm, |token, _, _| tokens.push(token));
         tokens
     }
 
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn emit_static_cut_all_pure3<'a>(
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        byte_offset_in_sentence: usize,
+        block_unicode_start: usize,
+        tokens: &mut Vec<Token<'a>>,
+    ) {
+        sd.for_each_prefix_u16::<true>(chars, |idx, end| {
+            let bs_rel = idx * 3;
+            let be_rel = end * 3;
+            let word = unsafe { block.get_unchecked(bs_rel..be_rel) };
+            let bs = byte_offset_in_sentence + bs_rel;
+            tokens.push(Token {
+                word,
+                start: block_unicode_start + idx,
+                end: block_unicode_start + end,
+                byte_start: bs,
+                byte_end: bs + word.len(),
+            });
+        });
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_static_cut_all_bmp<'a>(
+        sd: &StaticDict,
+        block: &'a str,
+        chars: &[u16],
+        offsets: &[u32],
+        byte_offset_in_sentence: usize,
+        block_unicode_start: usize,
+        tokens: &mut Vec<Token<'a>>,
+    ) {
+        sd.for_each_prefix_u16::<false>(chars, |idx, end| {
+            let bs_rel = offsets[idx] as usize;
+            let be_rel = offsets.get(end).map_or(block.len(), |&o| o as usize);
+            let word = &block[bs_rel..be_rel];
+            let bs = byte_offset_in_sentence + bs_rel;
+            tokens.push(Token {
+                word,
+                start: block_unicode_start + idx,
+                end: block_unicode_start + end,
+                byte_start: bs,
+                byte_end: bs + word.len(),
+            });
+        });
+    }
+
     /// Cut the input text, return all possible words
-    ///
-    /// ## Params
-    ///
-    /// `sentence`: input text
     pub fn cut_all<'a>(&self, sentence: &'a str) -> Vec<Token<'a>> {
         let base = sentence.as_ptr() as usize;
+        #[cfg_attr(not(feature = "default-dict"), allow(unused_mut))]
         let mut unicode_offset = 0;
 
         let mut tokens = Vec::with_capacity(output_capacity(sentence));
 
+        #[cfg(feature = "default-dict")]
+        if sentence.len() <= 256
+            && let Dict::Static(sd) = &self.dict
+        {
+            use std::mem::MaybeUninit;
+            let mut chars_uninit = [MaybeUninit::<u16>::uninit(); 256];
+            let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); 256];
+            let mut splitter = FastSplitter::<false>::new(sentence);
+            loop {
+                match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
+                    Ok(None) => return tokens,
+                    Err(()) => {
+                        let rest = &sentence[splitter.pos_bytes()..];
+                        self.cut_all_tls(rest, base, unicode_offset, &mut tokens);
+                        return tokens;
+                    }
+                    Ok(Some((FastBlock::Matched(block, kind), n))) => {
+                        let byte_offset_in_sentence = block.as_ptr() as usize - base;
+                        let block_unicode_start = unicode_offset;
+                        unicode_offset += n;
+                        // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
+                        let chars = unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                        match kind {
+                            BlockKind::Pure3Byte => Self::emit_static_cut_all_pure3(
+                                sd,
+                                block,
+                                chars,
+                                byte_offset_in_sentence,
+                                block_unicode_start,
+                                &mut tokens,
+                            ),
+                            BlockKind::Bmp { .. } => {
+                                // SAFETY: `next_block_stack` initialized `offsets_uninit[..n]` for `BlockKind::Bmp`.
+                                let offsets =
+                                    unsafe { std::slice::from_raw_parts(offsets_uninit.as_ptr() as *const u32, n) };
+                                Self::emit_static_cut_all_bmp(
+                                    sd,
+                                    block,
+                                    chars,
+                                    offsets,
+                                    byte_offset_in_sentence,
+                                    block_unicode_start,
+                                    &mut tokens,
+                                );
+                            }
+                            BlockKind::NonBmp => unreachable!(),
+                        }
+                    }
+                    Ok(Some((FastBlock::Unmatched(block), _))) => {
+                        Self::emit_cut_all_unmatched(block, base, &mut unicode_offset, &mut tokens);
+                    }
+                }
+            }
+        }
+
+        self.cut_all_tls(sentence, base, unicode_offset, &mut tokens);
+        tokens
+    }
+
+    #[inline(always)]
+    fn emit_cut_all_unmatched<'a>(
+        block: &'a str,
+        base: usize,
+        unicode_offset: &mut usize,
+        tokens: &mut Vec<Token<'a>>,
+    ) {
+        let bytes = block.as_bytes();
+        let len = bytes.len();
+        let block_byte_start = block.as_ptr() as usize - base;
+        let mut i = 0;
+        while i < len {
+            let b = unsafe { *bytes.get_unchecked(i) };
+            if b < 0x80 && !is_skip_cut_all_byte(b) {
+                let start_b = i;
+                i += 1;
+                while i < len && !is_skip_cut_all_byte(unsafe { *bytes.get_unchecked(i) }) {
+                    i += 1;
+                }
+                let word = unsafe { block.get_unchecked(start_b..i) };
+                let count = i - start_b;
+                let bs = block_byte_start + start_b;
+                let start = *unicode_offset;
+                *unicode_offset = start + count;
+                tokens.push(Token {
+                    word,
+                    start,
+                    end: *unicode_offset,
+                    byte_start: bs,
+                    byte_end: bs + count,
+                });
+            } else {
+                let clen = if b < 0x80 {
+                    1
+                } else if b < 0xE0 {
+                    2
+                } else if b < 0xF0 {
+                    3
+                } else {
+                    4
+                };
+                let word = unsafe { block.get_unchecked(i..i + clen) };
+                let bs = block_byte_start + i;
+                let start = *unicode_offset;
+                *unicode_offset = start + 1;
+                tokens.push(Token {
+                    word,
+                    start,
+                    end: *unicode_offset,
+                    byte_start: bs,
+                    byte_end: bs + clen,
+                });
+                i += clen;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn cut_all_tls<'a>(&self, sentence: &'a str, base: usize, mut unicode_offset: usize, tokens: &mut Vec<Token<'a>>) {
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            let Scratch { chars, .. } = &mut *scratch;
-            let mut splitter = SplitByCharacterClass::new(sentence, is_han_cut_all);
+            let Scratch { buf, .. } = &mut *scratch;
+            let mut splitter = FastSplitter::<false>::new(sentence);
 
-            while let Some(state) = splitter.next_recording(chars) {
-                match state {
-                    SplitState::Matched(block) => {
-                        assert!(!block.is_empty());
+            while let Some(fb) = splitter.next_block(buf) {
+                match fb {
+                    FastBlock::Matched(block, kind) => {
+                        let byte_offset_in_sentence = block.as_ptr() as usize - base;
                         let block_unicode_start = unicode_offset;
-                        unicode_offset += chars.len();
-                        self.cut_all_tokens(block, chars, base, block_unicode_start, &mut tokens);
-                    }
-                    SplitState::Unmatched(block) => {
-                        assert!(!block.is_empty());
-                        // RE_SKIP_CUT_ALL matched single characters, so each
-                        // is a token of its own; a run of what it did not
-                        // match (alphanumerics, `+`, `#`, newlines) is one.
-                        let mut i = 0;
-                        while i < chars.len() {
-                            let mut j = i + 1;
-                            if !is_skip_cut_all(chars[i].1) {
-                                while j < chars.len() && !is_skip_cut_all(chars[j].1) {
-                                    j += 1;
+                        match &self.dict {
+                            #[cfg(feature = "default-dict")]
+                            Dict::Static(sd) => match kind {
+                                BlockKind::Pure3Byte => {
+                                    let chars = &buf.chars_u16;
+                                    unicode_offset += chars.len();
+                                    Self::emit_static_cut_all_pure3(
+                                        sd,
+                                        block,
+                                        chars,
+                                        byte_offset_in_sentence,
+                                        block_unicode_start,
+                                        tokens,
+                                    );
                                 }
+                                BlockKind::Bmp { .. } => {
+                                    let chars = &buf.chars_u16;
+                                    unicode_offset += chars.len();
+                                    Self::emit_static_cut_all_bmp(
+                                        sd,
+                                        block,
+                                        chars,
+                                        &buf.offsets,
+                                        byte_offset_in_sentence,
+                                        block_unicode_start,
+                                        tokens,
+                                    );
+                                }
+                                BlockKind::NonBmp => {
+                                    let chars = &buf.chars_full;
+                                    unicode_offset += chars.len();
+                                    let mapped: Vec<u16> = chars
+                                        .iter()
+                                        .map(|&(_, c)| if (c as u32) < 0x1_0000 { c as u16 } else { 0xFFFF })
+                                        .collect();
+                                    sd.for_each_prefix_u16::<false>(&mapped, |idx, end| {
+                                        let bs_rel = chars[idx].0 as usize;
+                                        let be_rel = Self::byte_at_full(block, chars, end);
+                                        let word = &block[bs_rel..be_rel];
+                                        let bs = byte_offset_in_sentence + bs_rel;
+                                        tokens.push(Token {
+                                            word,
+                                            start: block_unicode_start + idx,
+                                            end: block_unicode_start + end,
+                                            byte_start: bs,
+                                            byte_end: bs + word.len(),
+                                        });
+                                    });
+                                }
+                            },
+                            Dict::Dynamic(dd) => {
+                                buf.ensure_chars_full(kind);
+                                let chars = &buf.chars_full;
+                                unicode_offset += chars.len();
+                                dd.trie.for_each_prefix_at_every_char(chars, |idx, end, _| {
+                                    let byte_start = chars[idx].0 as usize;
+                                    let word = &block[byte_start..Self::byte_at_full(block, chars, end)];
+                                    let bs = byte_offset_in_sentence + byte_start;
+                                    tokens.push(Token {
+                                        word,
+                                        start: block_unicode_start + idx,
+                                        end: block_unicode_start + end,
+                                        byte_start: bs,
+                                        byte_end: bs + word.len(),
+                                    });
+                                });
                             }
-                            let word = &block[Self::byte_at(block, chars, i)..Self::byte_at(block, chars, j)];
-                            tokens.push(Self::make_token_incremental(word, base, &mut unicode_offset, j - i));
-                            i = j;
                         }
+                    }
+                    FastBlock::Unmatched(block) => {
+                        Self::emit_cut_all_unmatched(block, base, &mut unicode_offset, tokens);
                     }
                 }
             }
             scratch.release_if_huge();
         });
-        tokens
     }
 
-    /// Cut the input text in search mode
-    ///
-    /// ## Params
-    ///
-    /// `sentence`: input text
-    ///
-    /// `hmm`: enable HMM or not
-    pub fn cut_for_search<'a>(&self, sentence: &'a str, hmm: bool) -> Vec<Token<'a>> {
-        let mut new_words = Vec::with_capacity(output_capacity(sentence));
-        self.cut_each(sentence, hmm, |token, _, block| {
-            // An alphanumeric token joined by connectors is a compound in the
-            // same sense as a multi-word Chinese term, so search mode offers
-            // its parts too: `WES-5.4.5` is findable as `WES` and `5.4.5` as
-            // well as whole. Without this, making `cut` keep such tokens whole
-            // would cost the recall the parts used to provide.
-            if token.word.as_bytes().iter().any(|&b| hmm::is_skip_connector(b)) {
-                let mut offset = 0;
-                for part in token.word.split(hmm::is_skip_connector_char) {
-                    // Only parts that could be searched on their own: a purely
-                    // numeric fragment of a version or part number (the `6` of
-                    // `3.6.3`) is noise, and so is a single character.
-                    if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
-                        let byte_start = token.byte_start + offset;
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn emit_static_search_grams<'a>(
+        sd: &StaticDict,
+        token: &Token<'a>,
+        sub: &[u16],
+        rel: impl Fn(usize) -> usize,
+        new_words: &mut Vec<Token<'a>>,
+    ) {
+        let word = token.word;
+        let char_count = sub.len();
+        // Cache Depth-2 lookup results so 3-grams never re-probe Depth 1/2.
+        let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
+        for i in 0..char_count - 1 {
+            let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
+            if i < 16 {
+                d2_cache[i] = val2;
+            }
+            if let Some(v) = val2
+                && v.is_word()
+            {
+                let r0 = rel(i);
+                let gram = &word[r0..rel(i + 2)];
+                let byte_start = token.byte_start + r0;
+                new_words.push(Token {
+                    word: gram,
+                    start: token.start + i,
+                    end: token.start + i + 2,
+                    byte_start,
+                    byte_end: byte_start + gram.len(),
+                });
+            }
+        }
+        if char_count > 3 {
+            for i in 0..char_count - 2 {
+                let val2 = if i < 16 {
+                    d2_cache[i]
+                } else {
+                    sd.lookup_d2(sub[i], sub[i + 1])
+                };
+                if let Some(v) = val2 {
+                    let node = v.d2_node();
+                    let c3 = sub[i + 2];
+                    if node != 0
+                        && v.filter_matches(c3)
+                        && let Some(v3) = sd.lookup_d3(node, c3)
+                        && v3.is_word()
+                    {
+                        let r0 = rel(i);
+                        let gram = &word[r0..rel(i + 3)];
+                        let byte_start = token.byte_start + r0;
                         new_words.push(Token {
-                            word: part,
-                            start: token.start + char_count(&token.word[..offset]),
-                            end: token.start + char_count(&token.word[..offset + part.len()]),
+                            word: gram,
+                            start: token.start + i,
+                            end: token.start + i + 3,
                             byte_start,
-                            byte_end: byte_start + part.len(),
+                            byte_end: byte_start + gram.len(),
                         });
                     }
-                    offset += part.len() + 1;
                 }
             }
-            // The block's characters give the byte offsets of the token's 2-
-            // and 3-character substrings and the characters to look up, so
-            // neither needs decoding again. A token from outside a dictionary
-            // block is a single character (or `\r\n`) and has no such
-            // substrings.
-            let Some(BlockRef { chars, start: x }) = block else {
-                new_words.push(token);
-                return;
-            };
-            let word = token.word;
-            let char_count = token.end - token.start;
-            // Byte offset within `word` of its `k`th character.
-            let rel = |k: usize| {
-                if k == char_count {
-                    word.len()
-                } else {
-                    (chars[x + k].0 - chars[x].0) as usize
-                }
-            };
-            let mut push_gram = |i: usize, len: usize| {
-                let gram_chars = chars[x + i..x + i + len].iter().map(|&(_, c)| c);
-                if self.trie.get_chars(gram_chars).is_some() {
-                    let gram = &word[rel(i)..rel(i + len)];
-                    let byte_start = token.byte_start + rel(i);
+        }
+    }
+
+    #[inline(never)]
+    fn emit_search_token<'a>(&self, token: Token<'a>, block_ref: BlockRef<'_>, new_words: &mut Vec<Token<'a>>) {
+        // Only scan for ASCII connectors when the block actually contains ASCII!
+        let maybe_ascii = match block_ref {
+            BlockRef::Pure3Byte { .. } => false,
+            BlockRef::Bmp { has_ascii, .. } => has_ascii,
+            BlockRef::NonBmp { .. } => true,
+        };
+        if maybe_ascii && token.word.as_bytes().iter().any(|&b| hmm::is_skip_connector(b)) {
+            let mut offset = 0;
+            for part in token.word.split(hmm::is_skip_connector_char) {
+                if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    let byte_start = token.byte_start + offset;
                     new_words.push(Token {
-                        word: gram,
-                        start: token.start + i,
-                        end: token.start + i + len,
+                        word: part,
+                        start: token.start + char_count(&token.word[..offset]),
+                        end: token.start + char_count(&token.word[..offset + part.len()]),
                         byte_start,
-                        byte_end: byte_start + gram.len(),
+                        byte_end: byte_start + part.len(),
                     });
                 }
-            };
-            if char_count > 2 {
+                offset += part.len() + 1;
+            }
+        }
+
+        let word = token.word;
+        let char_count = token.end - token.start;
+        if char_count <= 2 {
+            new_words.push(token);
+            return;
+        }
+
+        match (&self.dict, block_ref) {
+            #[cfg(feature = "default-dict")]
+            (Dict::Static(sd), BlockRef::Pure3Byte { chars, start: x }) => {
+                Self::emit_static_search_grams(sd, &token, &chars[x..x + char_count], |k| k * 3, new_words);
+            }
+            #[cfg(feature = "default-dict")]
+            (
+                Dict::Static(sd),
+                BlockRef::Bmp {
+                    chars,
+                    offsets,
+                    start: x,
+                    ..
+                },
+            ) => {
+                let base_off = offsets[x];
+                let rel = |k: usize| {
+                    if k == char_count {
+                        word.len()
+                    } else {
+                        (offsets[x + k] - base_off) as usize
+                    }
+                };
+                Self::emit_static_search_grams(sd, &token, &chars[x..x + char_count], rel, new_words);
+            }
+            (_, BlockRef::NonBmp { chars, start: x }) => {
+                let rel = |k: usize| {
+                    if k == char_count {
+                        word.len()
+                    } else {
+                        (chars[x + k].0 - chars[x].0) as usize
+                    }
+                };
+                let mut push_gram = |i: usize, len: usize| {
+                    let found = match &self.dict {
+                        #[cfg(feature = "default-dict")]
+                        Dict::Static(sd) => {
+                            let gram = &word[rel(i)..rel(i + len)];
+                            sd.get_str(gram).is_some()
+                        }
+                        Dict::Dynamic(dd) => {
+                            let gram_chars = chars[x + i..x + i + len].iter().map(|&(_, c)| c);
+                            dd.trie.get_chars(gram_chars).is_some()
+                        }
+                    };
+                    if found {
+                        let r0 = rel(i);
+                        let gram = &word[r0..rel(i + len)];
+                        let byte_start = token.byte_start + r0;
+                        new_words.push(Token {
+                            word: gram,
+                            start: token.start + i,
+                            end: token.start + i + len,
+                            byte_start,
+                            byte_end: byte_start + gram.len(),
+                        });
+                    }
+                };
                 for i in 0..char_count - 1 {
                     push_gram(i, 2);
                 }
+                if char_count > 3 {
+                    for i in 0..char_count - 2 {
+                        push_gram(i, 3);
+                    }
+                }
             }
-            if char_count > 3 {
-                for i in 0..char_count - 2 {
-                    push_gram(i, 3);
+            (Dict::Dynamic(_), _) => {
+                // Empty dynamic dict has no 2- or 3-gram dictionary entries.
+            }
+        }
+        new_words.push(token);
+    }
+
+    /// Cut the input text in search mode
+    pub fn cut_for_search<'a>(&self, sentence: &'a str, hmm: bool) -> Vec<Token<'a>> {
+        let mut new_words = Vec::with_capacity(output_capacity(sentence));
+        self.cut_each(sentence, hmm, |token, _, block| {
+            if let Some(block_ref) = block {
+                let is_short_pure3 = matches!(block_ref, BlockRef::Pure3Byte { .. }) && (token.end - token.start) <= 2;
+                if !is_short_pure3 {
+                    self.emit_search_token(token, block_ref, &mut new_words);
+                    return;
                 }
             }
             new_words.push(token);
@@ -1151,14 +2184,6 @@ impl Jieba {
     }
 
     /// Tokenize
-    ///
-    /// ## Params
-    ///
-    /// `sentence`: input text
-    ///
-    /// `mode`: tokenize mode
-    ///
-    /// `hmm`: enable HMM or not
     pub fn tokenize<'a>(&self, sentence: &'a str, mode: TokenizeMode, hmm: bool) -> Vec<Token<'a>> {
         match mode {
             TokenizeMode::Default => self.cut(sentence, hmm),
@@ -1167,33 +2192,49 @@ impl Jieba {
     }
 
     /// Tag the input text
-    ///
-    /// ## Params
-    ///
-    /// `sentence`: input text
-    ///
-    /// `hmm`: enable HMM or not
     pub fn tag<'a>(&'a self, sentence: &'a str, hmm: bool) -> Vec<Tag<'a>> {
         let mut tags = Vec::with_capacity(output_capacity(sentence));
         self.tag_each(sentence, hmm, |tag| tags.push(tag));
         tags
     }
 
-    /// Tag `sentence` and hand each tagged word to `emit` in order. `emit`
-    /// runs while the segmentation scratch is borrowed, so it must not
-    /// segment.
+    /// Resolve a token's tag using the hint from `cut_each`.
+    #[inline(always)]
+    pub(crate) fn resolve_tag<'a>(&'a self, word: &str, hint: i32, _is_unmatched: bool) -> &'a str {
+        match &self.dict {
+            #[cfg(feature = "default-dict")]
+            Dict::Static(sd) => {
+                if hint != NO_MATCH {
+                    sd.tag_str(hint as u8)
+                } else if _is_unmatched {
+                    // Default dictionary contains no single unmatched punctuation/whitespace tokens.
+                    "x"
+                } else {
+                    match sd.get_str(word) {
+                        Some((_, tag_id)) => sd.tag_str(tag_id),
+                        None => self.guess_tag(word),
+                    }
+                }
+            }
+            Dict::Dynamic(dd) => {
+                let word_id = if hint != NO_MATCH {
+                    Some(hint)
+                } else {
+                    dd.trie.get(word)
+                };
+                match word_id {
+                    Some(id) => &dd.tags[dd.records[id as usize].tag as usize],
+                    None => self.guess_tag(word),
+                }
+            }
+        }
+    }
+
+    /// Tag `sentence` and hand each tagged word to `emit` in order.
     fn tag_each<'a>(&'a self, sentence: &'a str, hmm: bool, mut emit: impl FnMut(Tag<'a>)) {
-        self.cut_each(sentence, hmm, |token, word_id, _| {
+        self.cut_each(sentence, hmm, |token, hint, block| {
             let word = token.word;
-            let word_id = if word_id != NO_MATCH {
-                Some(word_id)
-            } else {
-                self.trie.get(word)
-            };
-            let tag = match word_id {
-                Some(word_id) => &self.tags[self.records[word_id as usize].tag as usize],
-                None => self.guess_tag(word),
-            };
+            let tag = self.resolve_tag(word, hint, block.is_none());
             emit(Tag {
                 word,
                 tag,
@@ -1206,32 +2247,37 @@ impl Jieba {
     }
 
     /// Returns the POS tag of `word`.
-    ///
-    /// This is the same tag that `tag_each` gives the word: its dictionary
-    /// tag, or a guess if the word is not in the dictionary. The tag depends
-    /// only on the word, not on where it occurs, so callers can cut without
-    /// tagging and tag only the words they need.
-    #[cfg_attr(not(any(feature = "tfidf", feature = "textrank")), allow(dead_code))]
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn tag_of<'a>(&'a self, word: &str) -> &'a str {
-        match self.trie.get(word) {
-            Some(word_id) => &self.tags[self.records[word_id as usize].tag as usize],
-            None => self.guess_tag(word),
+        match &self.dict {
+            #[cfg(feature = "default-dict")]
+            Dict::Static(sd) => match sd.get_str(word) {
+                Some((_, tag_id)) => sd.tag_str(tag_id),
+                None => self.guess_tag(word),
+            },
+            Dict::Dynamic(dd) => match dd.trie.get(word) {
+                Some(word_id) => &dd.tags[dd.records[word_id as usize].tag as usize],
+                None => self.guess_tag(word),
+            },
         }
     }
 
     /// Guess the POS tag for an OOV word.
-    ///
-    /// For CJK words, uses the posseg HMM model (when available) to predict the tag.
-    /// For ASCII words, uses simple heuristics (digits → "m", alpha → "eng", else → "x").
     fn guess_tag(&self, word: &str) -> &'static str {
-        let mut eng = 0;
-        let mut m = 0;
-        for chr in word.chars() {
-            if chr.is_ascii_alphanumeric() {
-                eng += 1;
-                if chr.is_ascii_digit() {
-                    m += 1;
+        let mut eng = 0usize;
+        let mut m = 0usize;
+        let mut has_non_ascii = false;
+        for &b in word.as_bytes() {
+            if b < 0x80 {
+                if b.is_ascii_alphanumeric() {
+                    eng += 1;
+                    if b.is_ascii_digit() {
+                        m += 1;
+                    }
                 }
+            } else {
+                has_non_ascii = true;
             }
         }
         if eng > 0 {
@@ -1239,12 +2285,11 @@ impl Jieba {
         }
 
         #[cfg(feature = "default-dict")]
-        {
-            // Only use posseg HMM for words containing CJK characters
-            if word.chars().any(is_cjk) {
-                return posseg::guess_tag(word);
-            }
+        if has_non_ascii && word.chars().any(is_cjk) {
+            return posseg::guess_tag(word);
         }
+        #[cfg(not(feature = "default-dict"))]
+        let _ = has_non_ascii;
 
         "x"
     }
@@ -2317,11 +3362,91 @@ mod tests {
             "小明硕士毕业于中国科学院计算所后在日本京都大学深造",
             "他来到了网易杭研大厦",
             "我来到北京清华大学",
+            "iPhone15和网易杭研大厦一起发布",
+            "网易杭研大厦𠀀测试",
         ];
         for sentence in sentences {
             let builtin_words = jieba_builtin.cut(sentence, true);
             let custom_words = jieba_custom.cut(sentence, true);
             assert_eq!(custom_words, builtin_words, "mismatch for: {sentence}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_static_vs_dynamic_equivalence_edge_cases() {
+        let static_jieba = Jieba::new();
+        let mut dyn_jieba = Jieba::new();
+        // Force copy-on-write to DynamicDict with freq=0 so `total` and `log_total`
+        // remain identical to StaticDict.
+        dyn_jieba.add_word("__dummy_cow_trigger__", Some(0), Some("x"));
+
+        // Short (<= 256 B) and long (> 256 B) texts covering:
+        // - pure CJK, mixed ASCII+CJK (connectors), non-CJK BMP (〇, α, Ａ),
+        //   non-BMP CJK Ext B (𠀀, 𦡦) and emoji (😀), and depth-3+ fanout > 8.
+        let short_cases = [
+            "中华人民共和国〇αＡ测试，当上CEO，iPhone-15 Pro。",
+            "abc中华人民共和国拖拉机学院def，䶴中华人民共和国拖拉机学院。",
+            "𠀀中华人民共和国𦡦拖拉机学院😀网易杭研大厦abc123𠀀",
+            "小明硕士毕业于中国科学院计算所，中国人民共和国人民日报社。",
+            "abc123𠀀def456，未登录词测试𠀀尾字",
+            "单字𠀀",
+            // Unknown 1-char prefix of a dictionary word ("A股") must not compete as a fallback.
+            "A股东权益",
+        ];
+        let long_mixed = short_cases.join("；").repeat(4); // > 256 bytes, hits TLS paths
+        let long_pure_cjk = "小明硕士毕业于中国科学院计算所，中华人民共和国拖拉机学院。".repeat(6);
+        // Long repeated-character tie-breaking sensitive to f64 route precision.
+        let long_repeated_yi = "一".repeat(257);
+
+        let all_cases: Vec<&str> = short_cases
+            .iter()
+            .copied()
+            .chain([long_mixed.as_str(), long_pure_cjk.as_str(), long_repeated_yi.as_str()])
+            .collect();
+
+        for text in &all_cases {
+            for hmm in [false, true] {
+                assert_eq!(static_jieba.cut(text, hmm), dyn_jieba.cut(text, hmm), "cut hmm={hmm}");
+                assert_eq!(
+                    static_jieba.cut_for_search(text, hmm),
+                    dyn_jieba.cut_for_search(text, hmm),
+                    "cut_for_search hmm={hmm}"
+                );
+                assert_eq!(static_jieba.tag(text, hmm), dyn_jieba.tag(text, hmm), "tag hmm={hmm}");
+            }
+            assert_eq!(static_jieba.cut_all(text), dyn_jieba.cut_all(text), "cut_all");
+        }
+
+        // Exercise StaticDict lookup edge cases: non-CJK/non-ASCII BMP miss, has_word, suggest_freq, clear.
+        assert!(!static_jieba.has_word("Ω不存在"));
+        assert!(!static_jieba.has_word("𠀀"));
+        assert!(static_jieba.has_word("中华人民共和国"));
+        assert_eq!(static_jieba.suggest_freq("中出"), 348);
+        assert!(static_jieba.suggest_freq("未登录词测试串") >= 1);
+        let mut cleared = Jieba::new();
+        cleared.load_default_dict();
+        assert!(cleared.has_word("中国"));
+        cleared.clear();
+        assert!(!cleared.has_word("中国"));
+
+        // Exercise empty-dict HMM fast paths: short stack, long TLS, non-BMP, and >64-char Han run.
+        let empty = Jieba::empty();
+        let long_han_run = "小明硕士毕业于中国科学院计算所".repeat(6); // 90 contiguous Han chars (> STACK_MAX=64)
+        for text in [
+            "我是拖拉机学院手扶拖拉机专业的。",
+            "当上CEO，iPhone-15和网易杭研大厦",
+            "单",
+            "网易杭研大厦𠀀测试",
+            long_mixed.as_str(),
+            long_pure_cjk.as_str(),
+            long_han_run.as_str(),
+        ] {
+            let toks = empty.cut(text, true);
+            let joined: String = toks.iter().map(|t| t.word).collect();
+            assert_eq!(joined, text);
+            let search = empty.cut_for_search(text, true);
+            assert!(!search.is_empty());
         }
     }
 }
