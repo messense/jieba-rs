@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead};
+use std::sync::{Arc, OnceLock};
 
 use include_flate::flate;
 use ordered_float::OrderedFloat;
@@ -11,10 +13,11 @@ use crate::Jieba;
 
 flate!(static DEFAULT_IDF: str from "src/data/idf.txt" with zstd);
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct HeapNode<'a> {
     tfidf: OrderedFloat<f64>,
     word: &'a str,
+    hint: i32,
 }
 
 impl Ord for HeapNode<'_> {
@@ -29,21 +32,187 @@ impl PartialOrd for HeapNode<'_> {
     }
 }
 
+/// Fast inline byte-slice equality for short Chinese/ASCII words (avoids PLT `memcmp` call).
+#[inline(always)]
+fn bytes_eq_inline(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    unsafe {
+        if len == 6 {
+            let a0 = (pa as *const u32).read_unaligned();
+            let b0 = (pb as *const u32).read_unaligned();
+            let a1 = (pa.add(4) as *const u16).read_unaligned();
+            let b1 = (pb.add(4) as *const u16).read_unaligned();
+            return a0 == b0 && a1 == b1;
+        }
+        if len == 9 {
+            let a0 = (pa as *const u64).read_unaligned();
+            let b0 = (pb as *const u64).read_unaligned();
+            return a0 == b0 && *pa.add(8) == *pb.add(8);
+        }
+        if len >= 8 {
+            let mut i = 0;
+            while i + 8 <= len {
+                if (pa.add(i) as *const u64).read_unaligned() != (pb.add(i) as *const u64).read_unaligned() {
+                    return false;
+                }
+                i += 8;
+            }
+            return (pa.add(len - 8) as *const u64).read_unaligned()
+                == (pb.add(len - 8) as *const u64).read_unaligned();
+        }
+        if len >= 4 {
+            return (pa as *const u32).read_unaligned() == (pb as *const u32).read_unaligned()
+                && (pa.add(len - 4) as *const u32).read_unaligned()
+                    == (pb.add(len - 4) as *const u32).read_unaligned();
+        }
+        for i in 0..len {
+            if *pa.add(i) != *pb.add(i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline(always)]
+fn hash_str(s: &str) -> u64 {
+    let mut h = rustc_hash::FxBuildHasher.build_hasher();
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+/// Compact static IDF table referencing slices of `DEFAULT_IDF` with zero
+/// per-word heap allocations.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct IdfSlot {
+    /// `(byte_offset << 8) | byte_len`, or `0` for an empty slot.
+    off_len: u32,
+    /// Upper 32 bits of the key hash for fast rejection before byte compare.
+    hash_hi: u32,
+    idf: f64,
+}
+
+struct StaticIdf {
+    slots: Vec<IdfSlot>,
+    mask: usize,
+    median_idf: f64,
+}
+
+impl std::fmt::Debug for StaticIdf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticIdf")
+            .field("slots", &self.slots.len())
+            .field("median_idf", &self.median_idf)
+            .finish()
+    }
+}
+
+impl StaticIdf {
+    fn build(dict: &'static str) -> Self {
+        let base = dict.as_ptr() as usize;
+        let est_lines = bytecount::count(dict.as_bytes(), b'\n') + 1;
+        let cap = (est_lines * 10 / 7).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![
+            IdfSlot {
+                off_len: 0,
+                hash_hi: 0,
+                idf: 0.0,
+            };
+            cap
+        ];
+        let mut idfs: Vec<OrderedFloat<f64>> = Vec::with_capacity(est_lines);
+
+        for line in dict.lines() {
+            let mut parts = line.split_ascii_whitespace();
+            if let Some(word) = parts.next()
+                && let Some(idf) = parts.next().and_then(|x| x.parse::<f64>().ok())
+            {
+                let off = word.as_ptr() as usize - base;
+                let len = word.len();
+                debug_assert!(off < (1 << 24) && len > 0 && len < 256);
+                let off_len = ((off as u32) << 8) | (len as u32);
+                let h = hash_str(word);
+                let hash_hi = (h >> 32) as u32;
+                let mut i = (h as usize) & mask;
+                loop {
+                    let s = slots[i];
+                    if s.off_len == 0 {
+                        slots[i] = IdfSlot { off_len, hash_hi, idf };
+                        break;
+                    }
+                    if s.hash_hi == hash_hi {
+                        let so = (s.off_len >> 8) as usize;
+                        let sl = (s.off_len & 0xFF) as usize;
+                        if sl == len && &dict.as_bytes()[so..so + sl] == word.as_bytes() {
+                            slots[i].idf = idf;
+                            break;
+                        }
+                    }
+                    i = (i + 1) & mask;
+                }
+                idfs.push(OrderedFloat(idf));
+            }
+        }
+
+        let mid = idfs.len().saturating_sub(1) / 2;
+        let (_, median, _) = idfs.select_nth_unstable(mid);
+        StaticIdf {
+            slots,
+            mask,
+            median_idf: median.into_inner(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, word: &str, h: u64) -> Option<f64> {
+        let dict_bytes = DEFAULT_IDF.as_bytes();
+        let wbytes = word.as_bytes();
+        let wlen = wbytes.len();
+        if wlen == 0 || wlen >= 256 {
+            return None;
+        }
+        let hash_hi = (h >> 32) as u32;
+        let mut i = (h as usize) & self.mask;
+        loop {
+            let s = unsafe { *self.slots.get_unchecked(i) };
+            if s.off_len == 0 {
+                return None;
+            }
+            if s.hash_hi == hash_hi && (s.off_len & 0xFF) as usize == wlen {
+                let off = (s.off_len >> 8) as usize;
+                if bytes_eq_inline(unsafe { dict_bytes.get_unchecked(off..off + wlen) }, wbytes) {
+                    return Some(s.idf);
+                }
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+}
+
+static DEFAULT_STATIC_IDF: OnceLock<Arc<StaticIdf>> = OnceLock::new();
+
+fn default_static_idf() -> &'static Arc<StaticIdf> {
+    DEFAULT_STATIC_IDF.get_or_init(|| Arc::new(StaticIdf::build(&DEFAULT_IDF)))
+}
+
 /// TF-IDF keywords extraction
 ///
 /// Require `tfidf` feature to be enabled
 #[derive(Debug)]
 pub struct TfIdf {
+    default_idf: Option<Arc<StaticIdf>>,
     idf_dict: HashMap<String, f64>,
     median_idf: f64,
     config: KeywordExtractConfig,
 }
 
-/// Implementation of JiebaKeywordExtract using a TF-IDF dictionary.
-///
-/// This takes the segments produced by Jieba and attempts to extract keywords.
-/// Segments are filtered for stopwords and short terms. They are then matched
-/// against a loaded dictionary to calculate TF-IDF scores.
 impl TfIdf {
     /// Creates an TfIdf.
     ///
@@ -71,6 +240,7 @@ impl TfIdf {
     /// ```
     pub fn new(opt_dict: Option<&mut impl BufRead>, config: KeywordExtractConfig) -> Self {
         let mut instance = TfIdf {
+            default_idf: None,
             idf_dict: HashMap::default(),
             median_idf: 0.0,
             config,
@@ -123,18 +293,6 @@ impl TfIdf {
         Ok(())
     }
 
-    /// Load a dictionary held in memory, line by line and without copying.
-    fn load_str(&mut self, dict: &str) {
-        let mut idfs = Vec::with_capacity(bytecount::count(dict.as_bytes(), b'\n') + 1);
-        self.idf_dict.reserve(idfs.capacity());
-        for line in dict.lines() {
-            self.load_line(line, &mut idfs);
-        }
-        self.set_median(idfs);
-    }
-
-    /// Add the `word idf` entry on `line`, if it is one, recording the
-    /// value in `idfs` as well.
     #[inline]
     fn load_line(&mut self, line: &str, idfs: &mut Vec<OrderedFloat<f64>>) {
         let mut parts = line.split_whitespace();
@@ -146,15 +304,25 @@ impl TfIdf {
         }
     }
 
-    /// The median of the IDFs of one load, duplicates included, so that it
-    /// is over what was read rather than over the merged dictionary. It is
-    /// the lower median: the value with `len / 2` values above it, which is
-    /// ascending index `(len - 1) / 2`. Selection is linear, where the heap
-    /// this replaced popped half the values one by one.
     fn set_median(&mut self, mut idfs: Vec<OrderedFloat<f64>>) {
         let mid = idfs.len().saturating_sub(1) / 2;
         let (_, median, _) = idfs.select_nth_unstable(mid);
         self.median_idf = median.into_inner();
+    }
+
+    #[inline(always)]
+    fn lookup_idf(&self, word: &str, h: u64) -> f64 {
+        if !self.idf_dict.is_empty()
+            && let Some(&idf) = self.idf_dict.get(word)
+        {
+            return idf;
+        }
+        if let Some(ref sd) = self.default_idf
+            && let Some(idf) = sd.get(word, h)
+        {
+            return idf;
+        }
+        self.median_idf
     }
 
     pub fn config(&self) -> &KeywordExtractConfig {
@@ -166,16 +334,40 @@ impl TfIdf {
     }
 }
 
-/// TF-IDF keywords extraction.
-///
-/// Require `tfidf` feature to be enabled.
 impl Default for TfIdf {
-    /// Creates TfIdf with DEFAULT_STOP_WORDS, the default TfIdf dictionary,
-    /// 2 Unicode Scalar Value minimum for keywords, and no hmm in segmentation.
     fn default() -> Self {
-        let mut instance = TfIdf::new(None::<&mut io::Empty>, KeywordExtractConfigBuilder::default().build());
-        instance.load_str(&DEFAULT_IDF);
-        instance
+        let sd = Arc::clone(default_static_idf());
+        let median_idf = sd.median_idf;
+        TfIdf {
+            default_idf: Some(sd),
+            idf_dict: HashMap::default(),
+            median_idf,
+            config: KeywordExtractConfigBuilder::default().build(),
+        }
+    }
+}
+
+/// Push `node` into a tiny stack-allocated sorted top-k buffer (ascending best-first:
+/// `buf[0]` is best, `buf[len-1]` is worst).
+#[inline(always)]
+fn insert_top_small<'a>(buf: &mut [HeapNode<'a>], len: &mut usize, top_k: usize, node: HeapNode<'a>) {
+    // Remember: `node < worst` means `node` is BETTER than `worst` (per `HeapNode::Ord`).
+    let l = *len;
+    if l < top_k {
+        let mut i = l;
+        while i > 0 && node < buf[i - 1] {
+            buf[i] = buf[i - 1];
+            i -= 1;
+        }
+        buf[i] = node;
+        *len = l + 1;
+    } else if node < buf[l - 1] {
+        let mut i = l - 1;
+        while i > 0 && node < buf[i - 1] {
+            buf[i] = buf[i - 1];
+            i -= 1;
+        }
+        buf[i] = node;
     }
 }
 
@@ -226,39 +418,170 @@ impl KeywordExtract for TfIdf {
     /// );
     /// ```
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword> {
-        // Nothing to return, so skip cutting and tagging.
         if top_k == 0 {
             return Vec::new();
         }
 
-        // A handful of tags at most, so a scan beats building a set.
-        let allowed = |tag: &str| allowed_pos.is_empty() || allowed_pos.iter().any(|p| p == tag);
+        let has_pos_filter = !allowed_pos.is_empty();
+        let allowed = |tag: &str| !has_pos_filter || allowed_pos.iter().any(|p| p == tag);
 
-        // Count how often each keyword occurs, then filter by tag. A word
-        // has the same tag wherever it occurs, so we can cut without
-        // tagging and tag each distinct word once. Without a POS filter,
-        // only the `top_k` words returned are tagged.
-        // Sized for the distinct words of a long sentence, at roughly one
-        // per eight bytes of Chinese text; a longer text grows it.
-        let mut term_freq: HashMap<&str, u64> =
-            HashMap::with_capacity_and_hasher((sentence.len() / 8).min(1 << 10), rustc_hash::FxBuildHasher);
-        jieba.cut_each(sentence, self.config.use_hmm(), |t, _, _| {
-            if self.config.is_keyword(t.word) {
-                *term_freq.entry(t.word).or_insert(0) += 1;
+        // Stack-allocated small table for up to 48 distinct keywords (zero heap
+        // allocation for short sentences); spills to FxHashMap if exceeded.
+        const SMALL_CAP: usize = 48;
+        const SMALL_SLOTS: usize = 128;
+        const SMALL_MASK: usize = SMALL_SLOTS - 1;
+        const EMPTY_SLOT: u8 = u8::MAX;
+
+        use std::mem::MaybeUninit;
+        let mut small_slots = [EMPTY_SLOT; SMALL_SLOTS];
+        let mut small_entries_uninit: [MaybeUninit<(&str, u64, u64, i32)>; SMALL_CAP] =
+            [const { MaybeUninit::uninit() }; SMALL_CAP];
+        let small_entries: &mut [(&str, u64, u64, i32)] = unsafe {
+            std::slice::from_raw_parts_mut(
+                small_entries_uninit.as_mut_ptr() as *mut (&str, u64, u64, i32),
+                SMALL_CAP,
+            )
+        };
+        let mut small_len = 0usize;
+        let mut spilled: Option<HashMap<&str, (u64, u64, i32)>> = None;
+
+        jieba.cut_each(sentence, self.config.use_hmm(), |t, hint, _| {
+            if !self.config.is_keyword_with_len(t.word, t.end - t.start) {
+                return;
+            }
+            let w = t.word;
+            if let Some(ref mut map) = spilled {
+                let entry = map.entry(w).or_insert_with(|| (0, hash_str(w), hint));
+                entry.0 += 1;
+                return;
+            }
+
+            let h = hash_str(w);
+            let mut slot = (h as usize) & SMALL_MASK;
+            loop {
+                let idx = small_slots[slot];
+                if idx == EMPTY_SLOT {
+                    if small_len < SMALL_CAP {
+                        small_slots[slot] = small_len as u8;
+                        small_entries[small_len] = (w, 1, h, hint);
+                        small_len += 1;
+                    } else {
+                        let mut map: HashMap<&str, (u64, u64, i32)> = HashMap::with_capacity_and_hasher(
+                            (sentence.len() / 8).clamp(128, 1 << 10),
+                            rustc_hash::FxBuildHasher,
+                        );
+                        for &(ew, tf, eh, ehint) in &small_entries[..small_len] {
+                            map.insert(ew, (tf, eh, ehint));
+                        }
+                        map.insert(w, (1, h, hint));
+                        spilled = Some(map);
+                    }
+                    return;
+                }
+                let e = &mut small_entries[idx as usize];
+                if e.2 == h && bytes_eq_inline(e.0.as_bytes(), w.as_bytes()) {
+                    e.1 += 1;
+                    return;
+                }
+                slot = (slot + 1) & SMALL_MASK;
             }
         });
-        if !allowed_pos.is_empty() {
-            term_freq.retain(|word, _| allowed(jieba.tag_of(word)));
+
+        let inv_total: f64;
+        if let Some(mut map) = spilled {
+            if has_pos_filter {
+                map.retain(|word, &mut (_, _, hint)| allowed(jieba.resolve_tag(word, hint, false)));
+            }
+            let total: u64 = map.values().map(|v| v.0).sum();
+            inv_total = 1.0 / (total as f64);
+
+            let mut heap = BinaryHeap::with_capacity(top_k.min(map.len()));
+            for (&word, &(tf, h, hint)) in &map {
+                let idf = self.lookup_idf(word, h);
+                let node = HeapNode {
+                    tfidf: OrderedFloat(tf as f64 * idf * inv_total),
+                    word,
+                    hint,
+                };
+                if heap.len() < top_k {
+                    heap.push(node);
+                } else if let Some(mut worst) = heap.peek_mut()
+                    && node < *worst
+                {
+                    *worst = node;
+                }
+            }
+            let mut res = Vec::with_capacity(heap.len());
+            while let Some(w) = heap.pop() {
+                res.push(Keyword {
+                    keyword: String::from(w.word),
+                    weight: w.tfidf.into_inner(),
+                    tag: String::from(jieba.resolve_tag(w.word, w.hint, false)),
+                });
+            }
+            res.reverse();
+            return res;
         }
 
-        let total: u64 = term_freq.values().sum();
-        // The `top_k` best so far, the worst of them at the root.
-        let mut heap = BinaryHeap::with_capacity(top_k.min(term_freq.len()));
-        for (k, tf) in term_freq.iter() {
-            let idf = self.idf_dict.get(*k).unwrap_or(&self.median_idf);
+        // Fast stack path (small_len <= 48).
+        let mut total: u64 = 0;
+        if has_pos_filter {
+            let mut keep = 0;
+            for i in 0..small_len {
+                let e = small_entries[i];
+                if allowed(jieba.resolve_tag(e.0, e.3, false)) {
+                    small_entries[keep] = e;
+                    total += e.1;
+                    keep += 1;
+                }
+            }
+            small_len = keep;
+        } else {
+            for e in &small_entries[..small_len] {
+                total += e.1;
+            }
+        }
+
+        if small_len == 0 {
+            return Vec::new();
+        }
+        inv_total = 1.0 / (total as f64);
+
+        const SMALL_TOP: usize = 16;
+        if top_k <= SMALL_TOP {
+            let mut top_buf = [HeapNode {
+                tfidf: OrderedFloat(0.0),
+                word: "",
+                hint: crate::NO_MATCH,
+            }; SMALL_TOP];
+            let mut top_len = 0usize;
+            for &(word, tf, h, hint) in &small_entries[..small_len] {
+                let idf = self.lookup_idf(word, h);
+                let node = HeapNode {
+                    tfidf: OrderedFloat(tf as f64 * idf * inv_total),
+                    word,
+                    hint,
+                };
+                insert_top_small(&mut top_buf, &mut top_len, top_k, node);
+            }
+            let mut res = Vec::with_capacity(top_len);
+            for w in &top_buf[..top_len] {
+                res.push(Keyword {
+                    keyword: String::from(w.word),
+                    weight: w.tfidf.into_inner(),
+                    tag: String::from(jieba.resolve_tag(w.word, w.hint, false)),
+                });
+            }
+            return res;
+        }
+
+        let mut heap = BinaryHeap::with_capacity(top_k.min(small_len));
+        for &(word, tf, h, hint) in &small_entries[..small_len] {
+            let idf = self.lookup_idf(word, h);
             let node = HeapNode {
-                tfidf: OrderedFloat(*tf as f64 * idf / total as f64),
-                word: k,
+                tfidf: OrderedFloat(tf as f64 * idf * inv_total),
+                word,
+                hint,
             };
             if heap.len() < top_k {
                 heap.push(node);
@@ -268,22 +591,19 @@ impl KeywordExtract for TfIdf {
                 *worst = node;
             }
         }
-
         let mut res = Vec::with_capacity(heap.len());
         while let Some(w) = heap.pop() {
             res.push(Keyword {
                 keyword: String::from(w.word),
                 weight: w.tfidf.into_inner(),
-                tag: String::from(jieba.tag_of(w.word)),
+                tag: String::from(jieba.resolve_tag(w.word, w.hint, false)),
             });
         }
-
         res.reverse();
         res
     }
 }
 
-// These tests need the embedded dictionary for `Jieba::new`.
 #[cfg(all(test, feature = "default-dict"))]
 mod tests {
     use super::*;
