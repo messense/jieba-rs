@@ -62,6 +62,7 @@ pub struct Keyword {
 pub struct KeywordExtractConfig {
     stop_words: BTreeSet<String>,
     stop_words_lookup: FxHashSet<String>,
+    all_stop_words_ascii: bool,
     min_keyword_length: usize,
     use_hmm: bool,
 }
@@ -93,18 +94,57 @@ impl KeywordExtractConfig {
         self.min_keyword_length
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_keyword(&self, s: &str) -> bool {
-        // Only whether there are enough characters matters, so stop counting
-        // there.
-        if s.chars().take(self.min_keyword_length()).count() < self.min_keyword_length()
-            || self.stop_words_lookup.contains(s)
-        {
+        if s.chars().take(self.min_keyword_length).count() < self.min_keyword_length {
             return false;
         }
+        self.is_keyword_checked_len(s)
+    }
 
-        // Ideographs have no case; testing them would take a Unicode table
-        // lookup per character of nearly every word.
+    /// Fast variant when the caller already knows `s`'s character length
+    /// (e.g. `token.end - token.start`).
+    #[inline(always)]
+    pub(crate) fn is_keyword_with_len(&self, s: &str, char_len: usize) -> bool {
+        if char_len < self.min_keyword_length {
+            return false;
+        }
+        if self.all_stop_words_ascii && !s.is_empty() && s.as_bytes()[0] >= 0x80 {
+            return true;
+        }
+        self.is_keyword_checked_len(s)
+    }
+
+    #[inline]
+    fn is_keyword_checked_len(&self, s: &str) -> bool {
+        if self.stop_words_lookup.is_empty() {
+            return true;
+        }
+        if self.stop_words_lookup.contains(s) {
+            return false;
+        }
+        if s.is_ascii() {
+            let bytes = s.as_bytes();
+            if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+                return true;
+            }
+            if bytes.len() <= 64 {
+                let mut lower = [0u8; 64];
+                for (dst, &b) in lower[..bytes.len()].iter_mut().zip(bytes) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                // SAFETY: ASCII lowercase of valid ASCII is valid UTF-8.
+                let lower_str = unsafe { std::str::from_utf8_unchecked(&lower[..bytes.len()]) };
+                return !self.stop_words_lookup.contains(lower_str);
+            }
+            return !self.stop_words_lookup.contains(&s.to_ascii_lowercase());
+        }
+
+        if self.all_stop_words_ascii {
+            return true;
+        }
+
         let has_uppercase = s.chars().any(|ch| {
             if ch.is_ascii() {
                 ch.is_ascii_uppercase()
@@ -138,10 +178,12 @@ impl KeywordExtractConfigBuilder {
     pub fn build(self) -> KeywordExtractConfig {
         let mut stop_words_lookup =
             FxHashSet::with_capacity_and_hasher(self.stop_words.len(), rustc_hash::FxBuildHasher);
+        let all_stop_words_ascii = self.stop_words.iter().all(|w| w.is_ascii());
         stop_words_lookup.extend(self.stop_words.iter().cloned());
         KeywordExtractConfig {
             stop_words: self.stop_words,
             stop_words_lookup,
+            all_stop_words_ascii,
             min_keyword_length: self.min_keyword_length,
             use_hmm: self.use_hmm,
         }

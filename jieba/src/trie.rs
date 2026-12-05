@@ -119,6 +119,7 @@ impl CharTrie {
     }
 
     /// Make room for about `words` more words without rehashing.
+    #[cfg(any(test, feature = "default-dict"))]
     pub(crate) fn reserve(&mut self, words: usize) {
         // The default dictionary has 1.43 nodes per word; leave headroom.
         let nodes = self.len + words + words / 2;
