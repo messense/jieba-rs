@@ -3457,6 +3457,16 @@ mod tests {
             assert_eq!(static_jieba.cut_all(text), dyn_jieba.cut_all(text), "cut_all");
         }
 
+        // Exercise StaticDict lookup edge cases: non-CJK/non-ASCII BMP miss, has_word, suggest_freq, clear.
+        assert!(!static_jieba.has_word("Ω不存在"));
+        assert!(!static_jieba.has_word("𠀀"));
+        assert!(static_jieba.has_word("中华人民共和国"));
+        assert_eq!(static_jieba.suggest_freq("中出"), 348);
+        assert!(static_jieba.suggest_freq("未登录词测试串") >= 1);
+        let mut cleared = Jieba::new();
+        cleared.clear();
+        assert!(!cleared.has_word("中国"));
+
         // Exercise empty-dict HMM fast paths: short stack, long TLS, non-BMP, and >64-char Han run.
         let empty = Jieba::empty();
         let long_han_run = "小明硕士毕业于中国科学院计算所".repeat(6); // 90 contiguous Han chars (> STACK_MAX=64)

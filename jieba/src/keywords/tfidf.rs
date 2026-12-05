@@ -785,6 +785,14 @@ mod tests {
         assert_eq!(top20_pos.len(), 20);
         assert!(top20_pos.iter().all(|k| matches!(k.tag.as_str(), "n" | "ns" | "nt")));
 
+        // Exercise Debug, >256B word, 3/12-byte inline keys, and empty post-filter result.
+        assert!(format!("{extractor:?}").contains("StaticIdf"));
+        let long_ascii = "A".repeat(260);
+        let misc = format!("中华人民共和国 {long_ascii} 北京大学 人工智能技术");
+        let empty_pos = extractor.extract_keywords(&jieba, &misc, 5, vec!["__nonexistent_pos__".to_string()]);
+        assert!(empty_pos.is_empty());
+        assert!(!extractor.extract_keywords(&jieba, &misc, 5, vec![]).is_empty());
+
         // Exercise custom IDF dictionary path (non-static fallback)
         let mut custom = TfIdf::default();
         let custom_dict = "人工智能 12.5\n云计算 11.2\n中华人民共和国 9.8\n";
