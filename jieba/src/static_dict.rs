@@ -5,20 +5,21 @@
 //!
 //! - Depth 1: direct table over the main CJK block `0x4E00..=0x9FFF` (164 KiB)
 //!   plus ASCII (1 KiB) and a tiny sorted slice for other characters. Each
-//!   entry holds `log_prob = (ln(freq) - ln(total)) as f32` and `tag_id`
-//!   inline, so single-character lookups touch neither `log_freqs` nor `records`.
+//!   entry holds a `u16` `freq_id` (indexing into ~5k frequency-sorted exact
+//!   `f64` `log_probs`) and `tag_id` inline.
 //! - Depth 2: 256 KiB 3-bit blocked Bloom filter (`32,768 × u64`, ~1.1% FPR)
 //!   fronting a frequency-sorted 12-byte AoS open-addressed table (`262,144`
-//!   slots = 3.0 MiB, ~68% load) storing `(key, log_prob, meta)` in a single
+//!   slots = 3.0 MiB, ~68% load) storing `(key, meta, freq_id)` in a single
 //!   cache line.
 //! - Depth 3+: Compressed Sparse Row (CSR) sorted AoS children array
-//!   (`d3_edges`: 12 bytes per edge, `d3_offsets`: ~760 KiB). Median fanout is 1.
+//!   (`d3_edges`: 8 bytes per edge, `d3_offsets`: ~760 KiB). Median fanout is 1.
 //!
 //! Total hot working set for 95% of lookups is ~3.4 MiB (vs ~19.2 MiB for the
 //! generic `CharTrie` + `log_freqs`), keeping multi-core workloads inside L2.
 
 #![cfg(feature = "default-dict")]
 
+use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
 
 use crate::FxHashMap;
@@ -29,10 +30,8 @@ const CJK_LEN: usize = (CJK_MAX as usize - CJK_MIN as usize) + 1;
 
 const IS_WORD: u32 = 1 << 31;
 
-/// Sentinel tag_id stored in high 8 bits of `RouteEntry::end_and_tag` when a
-/// step is not a dictionary word.
+/// Sentinel tag_id stored in `RouteEntry::tag_id` when a step is not a dictionary word.
 pub(crate) const NO_TAG: u8 = 0xFF;
-pub(crate) const NO_TAG_SHIFTED: u32 = (NO_TAG as u32) << 24;
 
 /// Blocked Bloom filter: 32,768 × u64 = 256 KiB (k=3 bits -> ~1.1% FPR, 2x smaller L2 footprint).
 const BLOOM_BITS_LOG2: u32 = 15;
@@ -57,23 +56,24 @@ fn d2_slot_from_hash(h: u64) -> usize {
     ((h >> 24) as usize) & D2_MASK
 }
 
-/// Packed 8-byte DP route entry: `prob` + `(tag_id << 24) | end`.
+/// DP route entry storing full-precision `f64` log probability, `usize` end
+/// character index (overflow-free for any input length), and `tag_id`.
 #[derive(Clone, Copy)]
-#[repr(C)]
 pub(crate) struct RouteEntry {
-    pub(crate) prob: f32,
-    pub(crate) end_and_tag: u32,
+    pub(crate) prob: f64,
+    pub(crate) end: usize,
+    pub(crate) tag_id: u8,
 }
 
 impl RouteEntry {
     #[inline(always)]
     pub(crate) fn end(self) -> usize {
-        (self.end_and_tag & 0x00FF_FFFF) as usize
+        self.end
     }
 
     #[inline(always)]
     pub(crate) fn tag_id(self) -> u8 {
-        (self.end_and_tag >> 24) as u8
+        self.tag_id
     }
 }
 
@@ -81,18 +81,20 @@ impl RouteEntry {
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub(crate) struct RootSlot {
-    /// Pre-subtracted `(ln(freq) - log_total) as f32`, or `NEG_INFINITY`.
-    pub(crate) log_prob: f32,
     /// Bit 31: `IS_WORD`
     /// Bits 24..31: `tag_id` (0..127)
     /// Bits 0..16: `d1_id` (`0` = no children; `1..=5653` = has children)
     pub(crate) meta: u32,
+    /// Index into `StaticDict::log_probs` / `freqs` (valid when `IS_WORD` is set).
+    pub(crate) freq_id: u16,
+    _pad: u16,
 }
 
 impl RootSlot {
     const EMPTY: Self = Self {
-        log_prob: f32::NEG_INFINITY,
         meta: 0,
+        freq_id: 0,
+        _pad: 0,
     };
 
     #[inline(always)]
@@ -109,25 +111,22 @@ impl RootSlot {
     pub(crate) fn tag_id(self) -> u8 {
         ((self.meta >> 24) & 0x7F) as u8
     }
-
-    #[inline(always)]
-    pub(crate) fn tag_shifted(self) -> u32 {
-        self.meta & 0x7F00_0000
-    }
 }
 
-/// Depth-2 AoS slot: 12 bytes (`key`, `log_prob`, `meta`) — 1 cache line load per probe.
+/// Depth-2 AoS slot: 12 bytes (`key`, `meta`, `freq_id`) — 1 cache line load per probe.
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub(crate) struct D2Slot {
     /// `0` for empty slot; otherwise `(d1_id << 16) | c2`.
     pub(crate) key: u32,
-    pub(crate) log_prob: f32,
     /// Bit 31: `IS_WORD`
     /// Bits 23..31: 8-bit filter for depth-3 children
     /// Bits 17..23: 6-bit `tag_id` (0..63)
     /// Bits 0..17: `d2_node` (`0` = leaf; `1..=104214` = index into `d3_offsets`)
     pub(crate) meta: u32,
+    /// Index into `StaticDict::log_probs` / `freqs` (valid when `IS_WORD` is set).
+    pub(crate) freq_id: u16,
+    _pad: u16,
 }
 
 pub(crate) type D2Val = D2Slot;
@@ -149,29 +148,24 @@ impl D2Slot {
     }
 
     #[inline(always)]
-    pub(crate) fn tag_shifted(self) -> u32 {
-        (self.meta & (0x3F << 17)) << 7
-    }
-
-    #[inline(always)]
     pub(crate) fn filter_matches(self, ch: u16) -> bool {
         (self.meta & d2_filter_bit(ch)) != 0
     }
 }
 
-/// Depth-3+ AoS edge entry: 12 bytes (`log_prob`, `meta`, `ch`) so matching
+/// Depth-3+ AoS edge entry: 8 bytes (`meta`, `ch`, `freq_id`) so matching
 /// a character and reading its value touch a single cache line.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub(crate) struct D3Val {
-    pub(crate) log_prob: f32,
     /// Bit 31: `IS_WORD`
     /// Bits 24..31: 7-bit filter for next-level children
     /// Bits 18..24: 6-bit `tag_id` (0..63)
     /// Bits 0..18: `node_id` (`0` = leaf; `1..=195416` = index into `d3_offsets`)
     pub(crate) meta: u32,
     pub(crate) ch: u16,
-    _pad: u16,
+    /// Index into `StaticDict::log_probs` / `freqs` (valid when `IS_WORD` is set).
+    pub(crate) freq_id: u16,
 }
 
 impl D3Val {
@@ -188,11 +182,6 @@ impl D3Val {
     #[inline(always)]
     pub(crate) fn tag_id(self) -> u8 {
         ((self.meta >> 18) & 0x3F) as u8
-    }
-
-    #[inline(always)]
-    pub(crate) fn tag_shifted(self) -> u32 {
-        (self.meta & (0x3F << 18)) << 6
     }
 
     #[inline(always)]
@@ -222,10 +211,15 @@ pub(crate) struct StaticDict {
     d2_slots: Box<[D2Slot; D2_SLOTS]>,
     d3_offsets: Vec<u32>,
     d3_edges: Vec<D3Val>,
+    /// Distinct `(ln(freq) - log_total)` values ordered descending by frequency so
+    /// high-frequency entries stay hot in L1D.
+    log_probs: Box<[f64]>,
+    /// Exact integer frequencies corresponding to `log_probs`.
+    freqs: Box<[u32]>,
     tags: Vec<Box<str>>,
     pub(crate) total: usize,
     pub(crate) log_total: f64,
-    pub(crate) log1_f32: f32,
+    pub(crate) log1: f64,
     pub(crate) records_len: usize,
 }
 
@@ -271,10 +265,11 @@ impl StaticDict {
         }
 
         let log_total = (total as f64).ln();
-        let log1_f32 = (0.0f64 - log_total) as f32;
+        let log1 = 0.0f64 - log_total;
         let records_len = entries.len();
         // Sort entries descending by frequency so high-frequency bigrams claim
-        // probe-distance-0 slots in `d2_slots` before rare bigrams!
+        // probe-distance-0 slots in `d2_slots` before rare bigrams, and so
+        // distinct frequencies can be interned into L1D-hot `freq_id`s in one pass.
         entries.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
 
         let mut root_cjk: Box<[RootSlot; CJK_LEN]> =
@@ -290,7 +285,7 @@ impl StaticDict {
         struct TempEdge {
             parent: u32,
             ch: u16,
-            log_prob: f32,
+            freq_id: u16,
             flags_and_tag: u32,
             child: u32,
         }
@@ -301,9 +296,25 @@ impl StaticDict {
         const HIGH_BIT: u32 = 1 << 20;
         let mut high_node_next: u32 = 0;
 
+        let mut freqs: Vec<u32> = Vec::with_capacity(5_200);
+        let mut log_probs: Vec<f64> = Vec::with_capacity(5_200);
+        let mut prev_freq: Option<u32> = None;
+        let mut freq_id: u16 = 0;
+
         let mut char_buf: Vec<u16> = Vec::with_capacity(32);
 
         for &(word, freq, tag_id) in &entries {
+            if prev_freq != Some(freq) {
+                assert!(
+                    freqs.len() <= u16::MAX as usize,
+                    "static dict supports up to {} distinct frequencies",
+                    u16::MAX as usize + 1
+                );
+                freq_id = freqs.len() as u16;
+                freqs.push(freq);
+                log_probs.push((freq as f64).ln() - log_total);
+                prev_freq = Some(freq);
+            }
             char_buf.clear();
             for ch in word.chars() {
                 assert!((ch as u32) < 0x1_0000, "unexpected non-BMP char in default dict");
@@ -312,7 +323,6 @@ impl StaticDict {
             if char_buf.is_empty() {
                 continue;
             }
-            let log_prob = ((freq as f64).ln() - log_total) as f32;
             let c1 = char_buf[0];
 
             let r1: &mut RootSlot = if (CJK_MIN..=CJK_MAX).contains(&c1) {
@@ -324,7 +334,7 @@ impl StaticDict {
             };
 
             if char_buf.len() == 1 {
-                r1.log_prob = log_prob;
+                r1.freq_id = freq_id;
                 r1.meta = (r1.meta & 0xFFFF) | IS_WORD | ((tag_id as u32) << 24);
                 continue;
             }
@@ -349,8 +359,9 @@ impl StaticDict {
                 if k == 0 {
                     d2_slots[slot] = D2Slot {
                         key: key2,
-                        log_prob: f32::NEG_INFINITY,
                         meta: 0,
+                        freq_id: 0,
+                        _pad: 0,
                     };
                     d2_bloom[(h >> BLOOM_SHIFT) as usize] |= bloom_mask(h);
                     break;
@@ -359,7 +370,7 @@ impl StaticDict {
             }
 
             if char_buf.len() == 2 {
-                d2_slots[slot].log_prob = log_prob;
+                d2_slots[slot].freq_id = freq_id;
                 d2_slots[slot].meta = (d2_slots[slot].meta & !(0x3F << 17)) | IS_WORD | ((tag_id as u32) << 17);
                 continue;
             }
@@ -385,7 +396,7 @@ impl StaticDict {
                         temp_edges.push(TempEdge {
                             parent,
                             ch,
-                            log_prob: f32::NEG_INFINITY,
+                            freq_id: 0,
                             flags_and_tag: 0,
                             child: 0,
                         });
@@ -395,7 +406,7 @@ impl StaticDict {
                 };
 
                 if is_last {
-                    temp_edges[edge_idx].log_prob = log_prob;
+                    temp_edges[edge_idx].freq_id = freq_id;
                     temp_edges[edge_idx].flags_and_tag =
                         (temp_edges[edge_idx].flags_and_tag & !(0x3F << 18)) | IS_WORD | ((tag_id as u32) << 18);
                 } else {
@@ -445,10 +456,9 @@ impl StaticDict {
             cursor[p] += 1;
             let child = remap(e.child);
             d3_edges[dst] = D3Val {
-                log_prob: e.log_prob,
                 meta: e.flags_and_tag | child,
                 ch: e.ch,
-                _pad: 0,
+                freq_id: e.freq_id,
             };
         }
 
@@ -471,12 +481,20 @@ impl StaticDict {
             d2_slots,
             d3_offsets,
             d3_edges,
+            log_probs: log_probs.into_boxed_slice(),
+            freqs: freqs.into_boxed_slice(),
             tags,
             total,
             log_total,
-            log1_f32,
+            log1,
             records_len,
         }
+    }
+
+    #[inline(always)]
+    fn log_prob(&self, freq_id: u16) -> f64 {
+        // SAFETY: `freq_id` is assigned from `0..log_probs.len()` during construction.
+        unsafe { *self.log_probs.get_unchecked(freq_id as usize) }
     }
 
     #[inline(always)]
@@ -568,7 +586,7 @@ impl StaticDict {
     }
 
     #[inline]
-    pub(crate) fn get_str(&self, word: &str) -> Option<(f32, u8)> {
+    pub(crate) fn get_str(&self, word: &str) -> Option<(u16, u8)> {
         let mut chars = word.chars();
         let c1 = chars.next()?;
         if (c1 as u32) >= 0x1_0000 {
@@ -576,7 +594,7 @@ impl StaticDict {
         }
         let r1 = self.root_lookup(c1 as u16);
         let Some(c2) = chars.next() else {
-            return r1.is_word().then_some((r1.log_prob, r1.tag_id()));
+            return r1.is_word().then_some((r1.freq_id, r1.tag_id()));
         };
         let d1_id = r1.d1_id();
         if d1_id == 0 || (c2 as u32) >= 0x1_0000 {
@@ -584,7 +602,7 @@ impl StaticDict {
         }
         let val2 = self.lookup_d2_from_d1(d1_id, c2 as u16)?;
         let Some(c3) = chars.next() else {
-            return val2.is_word().then_some((val2.log_prob, val2.tag_id()));
+            return val2.is_word().then_some((val2.freq_id, val2.tag_id()));
         };
         let mut node = val2.d2_node();
         if node == 0 || (c3 as u32) >= 0x1_0000 || !val2.filter_matches(c3 as u16) {
@@ -598,7 +616,7 @@ impl StaticDict {
             }
             val = self.lookup_d3(node, ch as u16)?;
         }
-        val.is_word().then_some((val.log_prob, val.tag_id()))
+        val.is_word().then_some((val.freq_id, val.tag_id()))
     }
 
     #[inline]
@@ -643,13 +661,7 @@ impl StaticDict {
     #[inline]
     pub(crate) fn get_word_freq(&self, word: &str, default: usize) -> usize {
         match self.get_str(word) {
-            Some((log_prob, _)) => {
-                if log_prob.is_finite() {
-                    ((log_prob as f64) + self.log_total).exp().round() as usize
-                } else {
-                    0
-                }
-            }
+            Some((freq_id, _)) => self.freqs[freq_id as usize] as usize,
             None => default,
         }
     }
@@ -663,9 +675,10 @@ impl StaticDict {
         n: usize,
         mut node: u32,
         mut ch: u16,
-        route: &[RouteEntry],
-        best_prob: &mut f32,
-        best_end_tag: &mut u32,
+        route: &[MaybeUninit<RouteEntry>],
+        best_prob: &mut f64,
+        best_end: &mut usize,
+        best_tag: &mut u8,
     ) {
         let mut end = idx + 3;
         loop {
@@ -673,10 +686,12 @@ impl StaticDict {
                 return;
             };
             if val.is_word() {
-                let p = val.log_prob + unsafe { route.get_unchecked(end).prob };
-                if p >= *best_prob {
+                // SAFETY: `end >= idx + 3 > idx`, so `route[end]` was already initialized in the backward DP.
+                let p = self.log_prob(val.freq_id) + unsafe { route.get_unchecked(end).assume_init_ref().prob };
+                if *best_end == 0 || p >= *best_prob {
                     *best_prob = p;
-                    *best_end_tag = (end as u32) | val.tag_shifted();
+                    *best_end = end;
+                    *best_tag = val.tag_id();
                 }
             }
             if end >= n {
@@ -703,30 +718,39 @@ impl StaticDict {
         }
     }
 
-    /// Compute the optimal DP route over `chars` into `route[0..=chars.len()]`.
+    /// Compute the optimal DP route over `chars` into `route[0..=chars.len()]`,
+    /// returning the initialized slice.
     /// When `PURE_CJK` is true, every `c` in `chars` is guaranteed in `CJK_MIN..=CJK_MAX`.
     #[inline(always)]
-    pub(crate) fn calc_route_u16_slice<const PURE_CJK: bool>(&self, chars: &[u16], route: &mut [RouteEntry]) {
+    pub(crate) fn calc_route_u16_slice<'r, const PURE_CJK: bool>(
+        &self,
+        chars: &[u16],
+        route: &'r mut [MaybeUninit<RouteEntry>],
+    ) -> &'r [RouteEntry] {
         let n = chars.len();
         debug_assert!(route.len() > n);
         unsafe {
-            *route.get_unchecked_mut(n) = RouteEntry {
+            route.get_unchecked_mut(n).write(RouteEntry {
                 prob: 0.0,
-                end_and_tag: (n as u32) | NO_TAG_SHIFTED,
-            };
+                end: n,
+                tag_id: NO_TAG,
+            });
         }
 
-        let log1 = self.log1_f32;
+        let log1 = self.log1;
 
         for idx in (0..n).rev() {
             let c1 = unsafe { *chars.get_unchecked(idx) };
             let r1 = self.root_lookup_fast::<PURE_CJK>(c1);
 
-            let next_prob = unsafe { route.get_unchecked(idx + 1).prob };
-            let (mut best_prob, mut best_end_tag) = if r1.is_word() {
-                (r1.log_prob + next_prob, ((idx + 1) as u32) | r1.tag_shifted())
+            // SAFETY: `idx + 1 <= n` was written in the previous iteration (or before the loop).
+            let next_prob = unsafe { route.get_unchecked(idx + 1).assume_init_ref().prob };
+            let (mut best_prob, mut best_end, mut best_tag) = if r1.is_word() {
+                (self.log_prob(r1.freq_id) + next_prob, idx + 1, r1.tag_id())
             } else {
-                (log1 + next_prob, ((idx + 1) as u32) | NO_TAG_SHIFTED)
+                // No dictionary match yet; `best_end == 0` marks unmatched so unknown 1-char
+                // fallback only applies when no longer dictionary word starts at `idx`.
+                (f64::NEG_INFINITY, 0, NO_TAG)
             };
 
             let d1_id = r1.d1_id();
@@ -734,43 +758,62 @@ impl StaticDict {
                 let c2 = unsafe { *chars.get_unchecked(idx + 1) };
                 if let Some(val2) = self.lookup_d2_from_d1(d1_id, c2) {
                     if val2.is_word() {
-                        let p = val2.log_prob + unsafe { route.get_unchecked(idx + 2).prob };
-                        if p >= best_prob {
+                        let p = self.log_prob(val2.freq_id)
+                            + unsafe { route.get_unchecked(idx + 2).assume_init_ref().prob };
+                        if best_end == 0 || p >= best_prob {
                             best_prob = p;
-                            best_end_tag = ((idx + 2) as u32) | val2.tag_shifted();
+                            best_end = idx + 2;
+                            best_tag = val2.tag_id();
                         }
                     }
                     let d2_node = val2.d2_node();
                     if d2_node != 0 && idx + 2 < n {
                         let c3 = unsafe { *chars.get_unchecked(idx + 2) };
                         if val2.filter_matches(c3) {
-                            self.walk_d3_plus_u16(chars, idx, n, d2_node, c3, route, &mut best_prob, &mut best_end_tag);
+                            self.walk_d3_plus_u16(
+                                chars,
+                                idx,
+                                n,
+                                d2_node,
+                                c3,
+                                route,
+                                &mut best_prob,
+                                &mut best_end,
+                                &mut best_tag,
+                            );
                         }
                     }
                 }
             }
 
+            if best_end == 0 {
+                best_prob = log1 + next_prob;
+                best_end = idx + 1;
+            }
+
             unsafe {
-                *route.get_unchecked_mut(idx) = RouteEntry {
+                route.get_unchecked_mut(idx).write(RouteEntry {
                     prob: best_prob,
-                    end_and_tag: best_end_tag,
-                };
+                    end: best_end,
+                    tag_id: best_tag,
+                });
             }
         }
+
+        // SAFETY: every entry in `route[0..=n]` has been initialized above.
+        unsafe { std::slice::from_raw_parts(route.as_ptr() as *const RouteEntry, n + 1) }
     }
 
-    pub(crate) fn calc_route_u16(&self, chars: &[u16], route: &mut Vec<RouteEntry>) {
+    pub(crate) fn calc_route_u16<'r>(
+        &self,
+        chars: &[u16],
+        route: &'r mut Vec<MaybeUninit<RouteEntry>>,
+    ) -> &'r [RouteEntry] {
         let n = chars.len();
         if n + 1 > route.len() {
-            route.resize(
-                n + 1,
-                RouteEntry {
-                    prob: 0.0,
-                    end_and_tag: NO_TAG_SHIFTED,
-                },
-            );
+            route.resize(n + 1, MaybeUninit::uninit());
         }
-        self.calc_route_u16_slice::<false>(chars, route);
+        self.calc_route_u16_slice::<false>(chars, &mut route[..=n])
     }
 
     #[inline(always)]

@@ -1,8 +1,9 @@
 use std::io::BufRead;
+use std::mem::MaybeUninit;
 
 use crate::FxHashMap;
 use crate::errors::Error;
-use jieba_macros::generate_hmm_data;
+use jieba_macros::generate_hmm_f32_data;
 
 /// HMM-specific CJK range `[\u{4E00}-\u{9FD5}]`, the range the generated
 /// emission table covers.
@@ -121,40 +122,22 @@ static ALLOWED_PREV_STATUS: [[State; 2]; NUM_STATES] = [
     [State::End, State::Single],
 ];
 
-generate_hmm_data!();
+generate_hmm_f32_data!();
 
 const MIN_FLOAT: f32 = -1.0e20;
-
-#[inline(always)]
-fn clamp_f32(v: f64) -> f32 {
-    if v <= -1.0e19 { MIN_FLOAT } else { v as f32 }
-}
+const MIN_FLOAT_F64: f64 = -3.14e100;
 
 pub(crate) trait HmmParams {
     const IS_BUILTIN: bool = false;
-    fn initial_probs(&self) -> [f32; NUM_STATES];
-    fn trans_probs(&self) -> [[f32; NUM_STATES]; NUM_STATES];
-    fn emit_probs_u16(&self, ch: u16) -> [f32; NUM_STATES];
+    fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State;
 }
 
 /// The compile-time embedded HMM parameters.
 pub(crate) struct BuiltinHmm;
 
-impl HmmParams for BuiltinHmm {
-    const IS_BUILTIN: bool = true;
-
+impl BuiltinHmm {
     #[inline(always)]
-    fn initial_probs(&self) -> [f32; NUM_STATES] {
-        INITIAL_PROBS
-    }
-
-    #[inline(always)]
-    fn trans_probs(&self) -> [[f32; NUM_STATES]; NUM_STATES] {
-        TRANS_PROBS
-    }
-
-    #[inline(always)]
-    fn emit_probs_u16(&self, ch: u16) -> [f32; NUM_STATES] {
+    pub(crate) fn emit_probs_u16(ch: u16) -> [f32; NUM_STATES] {
         let offset = ch.wrapping_sub(HMM_HAN_MIN_U16) as usize;
         if offset < EMIT_TABLE.0.len() {
             // SAFETY: `offset < EMIT_TABLE.0.len()`.
@@ -165,10 +148,19 @@ impl HmmParams for BuiltinHmm {
     }
 }
 
+impl HmmParams for BuiltinHmm {
+    const IS_BUILTIN: bool = true;
+
+    #[inline(always)]
+    fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+        crate::simd::viterbi_forward_u16(chars, prev_bits)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct HmmContext {
     /// Bit-packed predecessor choices (4 bits per step: bit `y` == 1 means `y0`, else `y1`).
-    prev_bits: Vec<u8>,
+    prev_bits: Vec<MaybeUninit<u8>>,
     best_path: Vec<State>,
 }
 
@@ -182,8 +174,8 @@ impl HmmContext {
 /// Forward pass of Viterbi writing 4-bit packed predecessor masks into `prev_bits[1..len]`,
 /// returning the best final state (`End` or `Single`).
 #[inline(always)]
-fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_bits: &mut [u8]) -> State {
-    crate::simd::viterbi_forward_u16(chars, params, prev_bits)
+fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_bits: &mut [MaybeUninit<u8>]) -> State {
+    params.viterbi_forward_u16(chars, prev_bits)
 }
 
 #[inline(always)]
@@ -240,24 +232,28 @@ fn emit_path<'a>(
     }
 }
 
-/// Forward pass + backtrack into caller-provided stack `best_path[..chars.len()]`
-/// (requires `chars.len() <= 64`). Marked `#[inline(never)]` so Viterbi SIMD code
-/// is emitted once per `HmmParams` rather than duplicated per caller closure.
+/// Forward pass + backtrack into caller-provided uninitialized stack `best_path[..chars.len()]`
+/// (requires `chars.len() <= 64`), returning the initialized slice.
 #[inline(always)]
-fn viterbi_decode_stack_u16<P: HmmParams>(chars: &[u16], params: &P, best_path: &mut [State]) {
-    use std::mem::MaybeUninit;
+fn viterbi_decode_stack_u16<'a, P: HmmParams>(
+    chars: &[u16],
+    params: &P,
+    best_path: &'a mut [MaybeUninit<State>],
+) -> &'a [State] {
     const STACK_MAX: usize = 64;
     let c_len = chars.len();
-    debug_assert!(c_len <= STACK_MAX && best_path.len() >= c_len);
+    debug_assert!(c_len <= STACK_MAX && best_path.len() == c_len);
     let mut prev_bits = [MaybeUninit::<u8>::uninit(); STACK_MAX];
-    // SAFETY: `viterbi_forward_u16` only writes `prev_bits[1..c_len]` and never reads it.
-    let prev_slice = unsafe { std::slice::from_raw_parts_mut(prev_bits.as_mut_ptr() as *mut u8, c_len) };
-    let mut curr = viterbi_forward_u16(chars, params, prev_slice);
-    unsafe { *best_path.get_unchecked_mut(c_len - 1) = curr };
+    let mut curr = viterbi_forward_u16(chars, params, &mut prev_bits[..c_len]);
+    unsafe { best_path.get_unchecked_mut(c_len - 1).write(curr) };
     for t in (1..c_len).rev() {
-        curr = prev_state_from_mask(unsafe { *prev_slice.get_unchecked(t) }, curr);
-        unsafe { *best_path.get_unchecked_mut(t - 1) = curr };
+        // SAFETY: `viterbi_forward_u16` writes every element in `prev_bits[1..c_len]`.
+        let mask = unsafe { prev_bits.get_unchecked(t).assume_init() };
+        curr = prev_state_from_mask(mask, curr);
+        unsafe { best_path.get_unchecked_mut(t - 1).write(curr) };
     }
+    // SAFETY: every element in `best_path[0..c_len]` has been initialized above.
+    unsafe { std::slice::from_raw_parts(best_path.as_ptr() as *const State, c_len) }
 }
 
 /// Heap-backed Viterbi forward pass + backtrack for long Han runs (`> 64` chars).
@@ -266,7 +262,7 @@ fn viterbi_decode_stack_u16<P: HmmParams>(chars: &[u16], params: &P, best_path: 
 fn viterbi_decode_heap_u16<P: HmmParams>(chars: &[u16], params: &P, hmm_context: &mut HmmContext) {
     let c_len = chars.len();
     if hmm_context.prev_bits.len() < c_len {
-        hmm_context.prev_bits.resize(c_len, 0);
+        hmm_context.prev_bits.resize(c_len, MaybeUninit::uninit());
     }
     if hmm_context.best_path.len() < c_len {
         hmm_context.best_path.resize(c_len, State::Begin);
@@ -274,7 +270,9 @@ fn viterbi_decode_heap_u16<P: HmmParams>(chars: &[u16], params: &P, hmm_context:
     let mut curr = viterbi_forward_u16(chars, params, &mut hmm_context.prev_bits[..c_len]);
     hmm_context.best_path[c_len - 1] = curr;
     for t in (1..c_len).rev() {
-        curr = prev_state_from_mask(hmm_context.prev_bits[t], curr);
+        // SAFETY: `viterbi_forward_u16` writes every element in `prev_bits[1..c_len]`.
+        let mask = unsafe { hmm_context.prev_bits[t].assume_init() };
+        curr = prev_state_from_mask(mask, curr);
         hmm_context.best_path[t - 1] = curr;
     }
 }
@@ -294,8 +292,8 @@ fn cut_han_run_u16<'a, P: HmmParams>(
     // Ultra-fast register-only paths for 2-char and 3-char runs (the vast majority
     // of OOV runs in real Chinese text) on BuiltinHmm where INIT[E] == INIT[M] == MIN_FLOAT.
     if P::IS_BUILTIN && c_len == 2 {
-        let em0 = params.emit_probs_u16(chars[0]);
-        let em1 = params.emit_probs_u16(chars[1]);
+        let em0 = BuiltinHmm::emit_probs_u16(chars[0]);
+        let em1 = BuiltinHmm::emit_probs_u16(chars[1]);
         let score_be = (INITIAL_PROBS[0] + em0[0]) + TRANS_PROBS[0][1] + em1[1];
         let score_ss = (INITIAL_PROBS[3] + em0[3]) + TRANS_PROBS[3][3] + em1[3];
         if score_be > score_ss {
@@ -309,9 +307,9 @@ fn cut_han_run_u16<'a, P: HmmParams>(
     }
 
     if P::IS_BUILTIN && c_len == 3 {
-        let em0 = params.emit_probs_u16(chars[0]);
-        let em1 = params.emit_probs_u16(chars[1]);
-        let em2 = params.emit_probs_u16(chars[2]);
+        let em0 = BuiltinHmm::emit_probs_u16(chars[0]);
+        let em1 = BuiltinHmm::emit_probs_u16(chars[1]);
+        let em2 = BuiltinHmm::emit_probs_u16(chars[2]);
         let b0 = INITIAL_PROBS[0] + em0[0];
         let s0 = INITIAL_PROBS[3] + em0[3];
         // At t=1:
@@ -325,15 +323,17 @@ fn cut_han_run_u16<'a, P: HmmParams>(
         let s1 = s0 + TRANS_PROBS[3][3] + em1[3];
 
         // At t=2: End from {B1, M1} (M1 wins ties), Single from {E1, S1} (S1 wins ties).
-        let s_sbe = b1 + TRANS_PROBS[0][1];
-        let s_bme = m1 + TRANS_PROBS[2][1];
+        // Add em2 BEFORE comparing so missing emissions (MIN_FLOAT) collapse ties identically
+        // to the full Viterbi recurrence.
+        let s_sbe = (b1 + TRANS_PROBS[0][1]) + em2[1];
+        let s_bme = (m1 + TRANS_PROBS[2][1]) + em2[1];
         let end_from_b = s_sbe > s_bme;
-        let best_end = (if end_from_b { s_sbe } else { s_bme }) + em2[1];
+        let best_end = if end_from_b { s_sbe } else { s_bme };
 
-        let s_bes = e1 + TRANS_PROBS[1][3];
-        let s_sss = s1 + TRANS_PROBS[3][3];
+        let s_bes = (e1 + TRANS_PROBS[1][3]) + em2[3];
+        let s_sss = (s1 + TRANS_PROBS[3][3]) + em2[3];
         let single_from_e = s_bes > s_sss;
-        let best_single = (if single_from_e { s_bes } else { s_sss }) + em2[3];
+        let best_single = if single_from_e { s_bes } else { s_sss };
 
         let b0_off = byte_at(0);
         let b3_off = byte_at(3);
@@ -367,11 +367,8 @@ fn cut_han_run_u16<'a, P: HmmParams>(
     // and avoids zero-initializing unused stack bytes).
     const STACK_MAX: usize = 64;
     if c_len <= STACK_MAX {
-        use std::mem::MaybeUninit;
         let mut best_path = [MaybeUninit::<State>::uninit(); STACK_MAX];
-        // SAFETY: `viterbi_decode_stack_u16` writes every element in `0..c_len`.
-        let path_slice = unsafe { std::slice::from_raw_parts_mut(best_path.as_mut_ptr() as *mut State, c_len) };
-        viterbi_decode_stack_u16(chars, params, path_slice);
+        let path_slice = viterbi_decode_stack_u16(chars, params, &mut best_path[..c_len]);
         emit_path(text, path_slice, c_len, byte_at, words);
         return;
     }
@@ -516,25 +513,56 @@ pub(crate) fn cut_with_allocated_memory<'a, P: HmmParams>(
 /// A runtime-loadable HMM model for custom segmentation.
 #[derive(Debug, Clone)]
 pub struct HmmModel {
-    initial_probs: [f32; NUM_STATES],
-    trans_probs: [[f32; NUM_STATES]; NUM_STATES],
-    emit_probs: FxHashMap<u16, [f32; NUM_STATES]>,
+    initial_probs: [f64; NUM_STATES],
+    trans_probs: [[f64; NUM_STATES]; NUM_STATES],
+    emit_probs: FxHashMap<u16, [f64; NUM_STATES]>,
 }
 
 impl HmmParams for HmmModel {
-    #[inline(always)]
-    fn initial_probs(&self) -> [f32; NUM_STATES] {
-        self.initial_probs
-    }
+    fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+        let init = self.initial_probs;
+        let trans = self.trans_probs;
+        let trans0 = [trans[1][0], trans[0][1], trans[0][2], trans[1][3]];
+        let trans1 = [trans[3][0], trans[2][1], trans[2][2], trans[3][3]];
 
-    #[inline(always)]
-    fn trans_probs(&self) -> [[f32; NUM_STATES]; NUM_STATES] {
-        self.trans_probs
-    }
+        let emit = |ch: u16| self.emit_probs.get(&ch).copied().unwrap_or([MIN_FLOAT_F64; NUM_STATES]);
 
-    #[inline(always)]
-    fn emit_probs_u16(&self, ch: u16) -> [f32; NUM_STATES] {
-        self.emit_probs.get(&ch).copied().unwrap_or([MIN_FLOAT; NUM_STATES])
+        let em0 = emit(chars[0]);
+        let mut prev_v = [init[0] + em0[0], init[1] + em0[1], init[2] + em0[2], init[3] + em0[3]];
+
+        for t in 1..chars.len() {
+            let em = emit(chars[t]);
+
+            let p0_0 = (prev_v[1] + trans0[0]) + em[0];
+            let p1_0 = (prev_v[3] + trans1[0]) + em[0];
+            let c0 = p0_0 > p1_0;
+            let v0 = if c0 { p0_0 } else { p1_0 };
+
+            let p0_1 = (prev_v[0] + trans0[1]) + em[1];
+            let p1_1 = (prev_v[2] + trans1[1]) + em[1];
+            let c1 = p0_1 > p1_1;
+            let v1 = if c1 { p0_1 } else { p1_1 };
+
+            let p0_2 = (prev_v[0] + trans0[2]) + em[2];
+            let p1_2 = (prev_v[2] + trans1[2]) + em[2];
+            let c2 = p0_2 > p1_2;
+            let v2 = if c2 { p0_2 } else { p1_2 };
+
+            let p0_3 = (prev_v[1] + trans0[3]) + em[3];
+            let p1_3 = (prev_v[3] + trans1[3]) + em[3];
+            let c3 = p0_3 > p1_3;
+            let v3 = if c3 { p0_3 } else { p1_3 };
+
+            prev_v = [v0, v1, v2, v3];
+            let mask = (c0 as u8) | ((c1 as u8) << 1) | ((c2 as u8) << 2) | ((c3 as u8) << 3);
+            prev_bits[t].write(mask);
+        }
+
+        if prev_v[1] > prev_v[3] {
+            State::End
+        } else {
+            State::Single
+        }
     }
 }
 
@@ -562,12 +590,12 @@ impl HmmModel {
 
         let initial_probs = Self::parse_prob_line(&data_lines[0], "initial")?;
 
-        let mut trans_probs = [[0.0f32; NUM_STATES]; NUM_STATES];
+        let mut trans_probs = [[0.0f64; NUM_STATES]; NUM_STATES];
         for i in 0..NUM_STATES {
             trans_probs[i] = Self::parse_prob_line(&data_lines[1 + i], "transition")?;
         }
 
-        let mut emit_probs: FxHashMap<u16, [f32; NUM_STATES]> = FxHashMap::default();
+        let mut emit_probs: FxHashMap<u16, [f64; NUM_STATES]> = FxHashMap::default();
         for i in 0..NUM_STATES {
             for pair in data_lines[5 + i].split(',') {
                 let pair = pair.trim();
@@ -589,7 +617,7 @@ impl HmmModel {
                     .parse()
                     .map_err(|e| Error::InvalidHmmModel(format!("invalid emit prob: {e}")))?;
                 if (ch as u32) < 0x1_0000 {
-                    emit_probs.entry(ch as u16).or_insert([MIN_FLOAT; NUM_STATES])[i] = clamp_f32(prob);
+                    emit_probs.entry(ch as u16).or_insert([MIN_FLOAT_F64; NUM_STATES])[i] = prob;
                 }
             }
         }
@@ -601,12 +629,11 @@ impl HmmModel {
         })
     }
 
-    fn parse_prob_line(line: &str, context: &str) -> Result<[f32; NUM_STATES], Error> {
-        let vals: Vec<f32> = line
+    fn parse_prob_line(line: &str, context: &str) -> Result<[f64; NUM_STATES], Error> {
+        let vals: Vec<f64> = line
             .split_whitespace()
             .map(|v| {
                 v.parse::<f64>()
-                    .map(clamp_f32)
                     .map_err(|e| Error::InvalidHmmModel(format!("invalid {context} prob `{v}`: {e}")))
             })
             .collect::<Result<_, _>>()?;
@@ -626,6 +653,8 @@ pub(crate) fn builtin_hmm() -> BuiltinHmm {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::MaybeUninit;
+
     use expect_test::expect;
 
     use super::{BuiltinHmm, HmmContext, State, cut_with_allocated_memory, prev_state_from_mask, viterbi_forward_u16};
@@ -652,12 +681,12 @@ mod tests {
         let sentence = "小明硕士毕业于中国科学院计算所";
         let chars: Vec<u16> = sentence.chars().map(|c| c as u16).collect();
         let c_len = chars.len();
-        let mut prev_bits = vec![0u8; c_len];
+        let mut prev_bits = vec![MaybeUninit::new(0u8); c_len];
         let mut best_path = vec![State::Begin; c_len];
         let mut curr = viterbi_forward_u16(&chars, &BuiltinHmm, &mut prev_bits);
         best_path[c_len - 1] = curr;
         for t in (1..c_len).rev() {
-            curr = prev_state_from_mask(prev_bits[t], curr);
+            curr = prev_state_from_mask(unsafe { prev_bits[t].assume_init() }, curr);
             best_path[t - 1] = curr;
         }
         expect![[
@@ -674,6 +703,40 @@ mod tests {
         words.clear();
         cut("龘龘龘龘龘", &mut words);
         expect![[r#"["龘", "龘", "龘", "龘", "龘"]"#]].assert_eq(&format!("{:?}", words));
+        words.clear();
+        // Missing emission on 龘 collapses predecessor scores to a tie; higher state (S) wins.
+        cut("一一龘", &mut words);
+        expect![[r#"["一", "一", "龘"]"#]].assert_eq(&format!("{:?}", words));
+        words.clear();
+        cut("一一一龘", &mut words);
+        expect![[r#"["一一", "一", "龘"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    fn test_custom_hmm_model_preserves_f64_precision() {
+        use std::io::BufReader;
+
+        use super::HmmModel;
+
+        // Differences beyond f32 precision (-0.69314718 vs -0.69314719) must remain distinct.
+        let model_data = "\
+-0.69314718 -3.14e100 -3.14e100 -0.69314719
+-3.14e100 0.0 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 0.0
+中:0.0
+中:0.0
+中:-3.14e100
+中:0.0
+";
+        let model = HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap();
+        let mut hmm_context = HmmContext::default();
+        let sentence = "中中";
+        let chars = decode(sentence);
+        let mut words = Vec::new();
+        cut_with_allocated_memory(sentence, &chars, &mut |w, _| words.push(w), &model, &mut hmm_context);
+        assert_eq!(words, vec!["中中"]);
     }
 
     #[test]
@@ -719,5 +782,20 @@ mod tests {
             abc- -> ["abc", "-"]
             -abc -> ["-", "abc"]"#]]
         .assert_eq(&got.join("\n"));
+    }
+
+    #[test]
+    fn test_legacy_generate_hmm_data_macro_compat() {
+        #[allow(dead_code)]
+        mod legacy {
+            const MIN_FLOAT: f64 = -3.14e100;
+            jieba_macros::generate_hmm_data!();
+        }
+        let _: &[f64; 4] = &legacy::INITIAL_PROBS;
+        let _: &[[f64; 4]; 4] = &legacy::TRANS_PROBS;
+        assert_eq!(legacy::EMIT_NONE, u16::MAX);
+        const { assert!(legacy::EMIT_MIN_CHAR >= 0x4E00) };
+        assert!(!legacy::EMIT_INDEX.is_empty());
+        assert!(!legacy::EMIT_PROBS.is_empty());
     }
 }

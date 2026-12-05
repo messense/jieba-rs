@@ -180,7 +180,7 @@ fn output_capacity(sentence: &str) -> usize {
 #[derive(Default)]
 struct Scratch {
     #[cfg(feature = "default-dict")]
-    route_static: Vec<StaticRouteEntry>,
+    route_static: Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
     route_dyn: Vec<DynRouteEntry>,
     buf: BlockBuf,
     hmm: hmm::HmmContext,
@@ -933,15 +933,9 @@ impl Jieba {
 
     #[cfg(feature = "default-dict")]
     #[inline(always)]
-    fn ensure_static_route(route: &mut Vec<StaticRouteEntry>, n: usize) {
+    fn ensure_static_route(route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>, n: usize) {
         if n + 1 > route.len() {
-            route.resize(
-                n + 1,
-                StaticRouteEntry {
-                    prob: 0.0,
-                    end_and_tag: static_dict::NO_TAG_SHIFTED,
-                },
-            );
+            route.resize(n + 1, std::mem::MaybeUninit::uninit());
         }
     }
 
@@ -955,10 +949,10 @@ impl Jieba {
         block: &'a str,
         chars: &[u16],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut [StaticRouteEntry],
+        route: &mut [std::mem::MaybeUninit<StaticRouteEntry>],
         hmm_context: &mut hmm::HmmContext,
     ) {
-        sd.calc_route_u16_slice::<true>(chars, route);
+        let route = sd.calc_route_u16_slice::<true>(chars, route);
         let n = chars.len();
         let mut x = 0;
 
@@ -1004,7 +998,7 @@ impl Jieba {
         block: &'a str,
         chars: &[u16],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut Vec<StaticRouteEntry>,
+        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
         hmm_context: &mut hmm::HmmContext,
     ) {
         Self::ensure_static_route(route, chars.len());
@@ -1053,10 +1047,10 @@ impl Jieba {
         chars: &[u16],
         offsets: &[u32],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut [StaticRouteEntry],
+        route: &mut [std::mem::MaybeUninit<StaticRouteEntry>],
         hmm_context: &mut hmm::HmmContext,
     ) {
-        sd.calc_route_u16_slice::<false>(chars, route);
+        let route = sd.calc_route_u16_slice::<false>(chars, route);
         let n = chars.len();
         let byte_at = |idx: usize| offsets.get(idx).map_or(block.len(), |&o| o as usize);
         let mut x = 0;
@@ -1095,7 +1089,7 @@ impl Jieba {
         chars: &[u16],
         offsets: &[u32],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut Vec<StaticRouteEntry>,
+        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
         hmm_context: &mut hmm::HmmContext,
     ) {
         Self::ensure_static_route(route, chars.len());
@@ -1186,7 +1180,7 @@ impl Jieba {
         block: &'a str,
         chars: &[(u32, char)],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut Vec<StaticRouteEntry>,
+        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
         hmm_context: &mut hmm::HmmContext,
     ) {
         // StaticDict contains 0 non-BMP characters, so any non-BMP char is OOV
@@ -1195,7 +1189,7 @@ impl Jieba {
             .iter()
             .map(|&(_, c)| if (c as u32) < 0x1_0000 { c as u16 } else { 0xFFFF })
             .collect();
-        sd.calc_route_u16(&mapped, route);
+        let route = sd.calc_route_u16(&mapped, route);
         let n = chars.len();
         let mut x = 0;
         let mut left: Option<usize> = None;
@@ -1324,21 +1318,11 @@ impl Jieba {
                     let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
                     let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
                     let mut route_uninit = [MaybeUninit::<StaticRouteEntry>::uninit(); STACK_LIMIT + 1];
-                    let chars_buf =
-                        unsafe { std::slice::from_raw_parts_mut(chars_uninit.as_mut_ptr() as *mut u16, STACK_LIMIT) };
-                    let offsets_buf =
-                        unsafe { std::slice::from_raw_parts_mut(offsets_uninit.as_mut_ptr() as *mut u32, STACK_LIMIT) };
-                    let route_buf = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            route_uninit.as_mut_ptr() as *mut StaticRouteEntry,
-                            STACK_LIMIT + 1,
-                        )
-                    };
                     let mut hmm_context = hmm::HmmContext::default();
                     let mut splitter = FastSplitter::<true>::new(sentence);
 
                     loop {
-                        match splitter.next_block_stack(chars_buf, offsets_buf) {
+                        match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
                             Ok(None) => return,
                             Err(()) => {
                                 let rest = &sentence[splitter.pos_bytes()..];
@@ -1346,7 +1330,9 @@ impl Jieba {
                                 return;
                             }
                             Ok(Some((FastBlock::Matched(block, BlockKind::Pure3Byte), n))) => {
-                                let chars = &chars_buf[..n];
+                                // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
+                                let chars =
+                                    unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
                                 let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                     emit(
                                         Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1360,7 +1346,7 @@ impl Jieba {
                                         block,
                                         chars,
                                         &mut sink,
-                                        route_buf,
+                                        &mut route_uninit[..=n],
                                         &mut hmm_context,
                                     );
                                 } else {
@@ -1369,14 +1355,17 @@ impl Jieba {
                                         block,
                                         chars,
                                         &mut sink,
-                                        route_buf,
+                                        &mut route_uninit[..=n],
                                         &mut hmm_context,
                                     );
                                 }
                             }
                             Ok(Some((FastBlock::Matched(block, BlockKind::Bmp { has_ascii }), n))) => {
-                                let chars = &chars_buf[..n];
-                                let offsets = &offsets_buf[..n];
+                                // SAFETY: `next_block_stack` initialized `chars_uninit[..n]` and `offsets_uninit[..n]`.
+                                let chars =
+                                    unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                                let offsets =
+                                    unsafe { std::slice::from_raw_parts(offsets_uninit.as_ptr() as *const u32, n) };
                                 let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                     emit(
                                         Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1396,7 +1385,7 @@ impl Jieba {
                                         chars,
                                         offsets,
                                         &mut sink,
-                                        route_buf,
+                                        &mut route_uninit[..=n],
                                         &mut hmm_context,
                                     );
                                 } else {
@@ -1406,7 +1395,7 @@ impl Jieba {
                                         chars,
                                         offsets,
                                         &mut sink,
-                                        route_buf,
+                                        &mut route_uninit[..=n],
                                         &mut hmm_context,
                                     );
                                 }
@@ -1443,13 +1432,10 @@ impl Jieba {
         let mut unicode_offset = 0;
         let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
         let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
-        let chars_buf = unsafe { std::slice::from_raw_parts_mut(chars_uninit.as_mut_ptr() as *mut u16, STACK_LIMIT) };
-        let offsets_buf =
-            unsafe { std::slice::from_raw_parts_mut(offsets_uninit.as_mut_ptr() as *mut u32, STACK_LIMIT) };
         let mut hmm_context = hmm::HmmContext::default();
         let mut splitter = FastSplitter::<true>::new(sentence);
         loop {
-            match splitter.next_block_stack(chars_buf, offsets_buf) {
+            match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
                 Ok(None) => return,
                 Err(()) => {
                     let rest = &sentence[splitter.pos_bytes()..];
@@ -1457,7 +1443,8 @@ impl Jieba {
                     return;
                 }
                 Ok(Some((FastBlock::Matched(block, BlockKind::Pure3Byte), n))) => {
-                    let chars = &chars_buf[..n];
+                    // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
+                    let chars = unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
                     let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                         emit(
                             Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1472,8 +1459,9 @@ impl Jieba {
                     }
                 }
                 Ok(Some((FastBlock::Matched(block, BlockKind::Bmp { has_ascii }), n))) => {
-                    let chars = &chars_buf[..n];
-                    let offsets = &offsets_buf[..n];
+                    // SAFETY: `next_block_stack` initialized `chars_uninit[..n]` and `offsets_uninit[..n]`.
+                    let chars = unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                    let offsets = unsafe { std::slice::from_raw_parts(offsets_uninit.as_ptr() as *const u32, n) };
                     let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                         emit(
                             Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1810,11 +1798,9 @@ impl Jieba {
             use std::mem::MaybeUninit;
             let mut chars_uninit = [MaybeUninit::<u16>::uninit(); 256];
             let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); 256];
-            let chars_buf = unsafe { std::slice::from_raw_parts_mut(chars_uninit.as_mut_ptr() as *mut u16, 256) };
-            let offsets_buf = unsafe { std::slice::from_raw_parts_mut(offsets_uninit.as_mut_ptr() as *mut u32, 256) };
             let mut splitter = FastSplitter::<false>::new(sentence);
             loop {
-                match splitter.next_block_stack(chars_buf, offsets_buf) {
+                match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
                     Ok(None) => return tokens,
                     Err(()) => {
                         let rest = &sentence[splitter.pos_bytes()..];
@@ -1825,7 +1811,8 @@ impl Jieba {
                         let byte_offset_in_sentence = block.as_ptr() as usize - base;
                         let block_unicode_start = unicode_offset;
                         unicode_offset += n;
-                        let chars = &chars_buf[..n];
+                        // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
+                        let chars = unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
                         match kind {
                             BlockKind::Pure3Byte => Self::emit_static_cut_all_pure3(
                                 sd,
@@ -1835,15 +1822,20 @@ impl Jieba {
                                 block_unicode_start,
                                 &mut tokens,
                             ),
-                            BlockKind::Bmp { .. } => Self::emit_static_cut_all_bmp(
-                                sd,
-                                block,
-                                chars,
-                                &offsets_buf[..n],
-                                byte_offset_in_sentence,
-                                block_unicode_start,
-                                &mut tokens,
-                            ),
+                            BlockKind::Bmp { .. } => {
+                                // SAFETY: `next_block_stack` initialized `offsets_uninit[..n]` for `BlockKind::Bmp`.
+                                let offsets =
+                                    unsafe { std::slice::from_raw_parts(offsets_uninit.as_ptr() as *const u32, n) };
+                                Self::emit_static_cut_all_bmp(
+                                    sd,
+                                    block,
+                                    chars,
+                                    offsets,
+                                    byte_offset_in_sentence,
+                                    block_unicode_start,
+                                    &mut tokens,
+                                );
+                            }
                             BlockKind::NonBmp => unreachable!(),
                         }
                     }
@@ -3385,8 +3377,9 @@ mod tests {
     fn test_static_vs_dynamic_equivalence_edge_cases() {
         let static_jieba = Jieba::new();
         let mut dyn_jieba = Jieba::new();
-        // Force copy-on-write to DynamicDict without affecting any words in the test texts.
-        dyn_jieba.add_word("__dummy_cow_trigger__", Some(1), Some("x"));
+        // Force copy-on-write to DynamicDict with freq=0 so `total` and `log_total`
+        // remain identical to StaticDict.
+        dyn_jieba.add_word("__dummy_cow_trigger__", Some(0), Some("x"));
 
         // Short (<= 256 B) and long (> 256 B) texts covering:
         // - pure CJK, mixed ASCII+CJK (connectors), non-CJK BMP (〇, α, Ａ),
@@ -3398,14 +3391,18 @@ mod tests {
             "小明硕士毕业于中国科学院计算所，中国人民共和国人民日报社。",
             "abc123𠀀def456，未登录词测试𠀀尾字",
             "单字𠀀",
+            // Unknown 1-char prefix of a dictionary word ("A股") must not compete as a fallback.
+            "A股东权益",
         ];
         let long_mixed = short_cases.join("；").repeat(4); // > 256 bytes, hits TLS paths
         let long_pure_cjk = "小明硕士毕业于中国科学院计算所，中华人民共和国拖拉机学院。".repeat(6);
+        // Long repeated-character tie-breaking sensitive to f64 route precision.
+        let long_repeated_yi = "一".repeat(257);
 
         let all_cases: Vec<&str> = short_cases
             .iter()
             .copied()
-            .chain([long_mixed.as_str(), long_pure_cjk.as_str()])
+            .chain([long_mixed.as_str(), long_pure_cjk.as_str(), long_repeated_yi.as_str()])
             .collect();
 
         for text in &all_cases {

@@ -602,12 +602,6 @@ impl KeywordExtract for TfIdf {
         let mut small_slots = [EMPTY_SLOT; SMALL_SLOTS];
         let mut small_entries_uninit: [MaybeUninit<(&str, u64, u64, i32)>; SMALL_CAP] =
             [const { MaybeUninit::uninit() }; SMALL_CAP];
-        let small_entries: &mut [(&str, u64, u64, i32)] = unsafe {
-            std::slice::from_raw_parts_mut(
-                small_entries_uninit.as_mut_ptr() as *mut (&str, u64, u64, i32),
-                SMALL_CAP,
-            )
-        };
         let mut small_len = 0usize;
         let mut spilled: Option<HashMap<&str, (u64, u64, i32)>> = None;
 
@@ -628,20 +622,22 @@ impl KeywordExtract for TfIdf {
                 if idx == EMPTY_SLOT {
                     if small_len < SMALL_CAP {
                         small_slots[slot] = small_len as u8;
-                        small_entries[small_len] = (w, 1, h, hint);
+                        small_entries_uninit[small_len].write((w, 1, h, hint));
                         small_len += 1;
                     } else {
-                        spilled = Some(spill_tfidf_table(
-                            &small_entries[..small_len],
-                            sentence.len(),
-                            w,
-                            h,
-                            hint,
-                        ));
+                        // SAFETY: `small_entries_uninit[..small_len]` is fully initialized.
+                        let entries_slice = unsafe {
+                            std::slice::from_raw_parts(
+                                small_entries_uninit.as_ptr() as *const (&str, u64, u64, i32),
+                                small_len,
+                            )
+                        };
+                        spilled = Some(spill_tfidf_table(entries_slice, sentence.len(), w, h, hint));
                     }
                     return;
                 }
-                let e = &mut small_entries[idx as usize];
+                // SAFETY: `small_slots` only stores indices `< small_len` already written.
+                let e = unsafe { small_entries_uninit[idx as usize].assume_init_mut() };
                 if e.2 == h && e.0 == w {
                     e.1 += 1;
                     return;
@@ -653,6 +649,14 @@ impl KeywordExtract for TfIdf {
         if let Some(map) = spilled {
             return self.finish_spilled(jieba, map, top_k, &allowed_pos);
         }
+
+        // SAFETY: `small_entries_uninit[..small_len]` is fully initialized.
+        let small_entries: &mut [(&str, u64, u64, i32)] = unsafe {
+            std::slice::from_raw_parts_mut(
+                small_entries_uninit.as_mut_ptr() as *mut (&str, u64, u64, i32),
+                small_len,
+            )
+        };
 
         // Fast stack path (small_len <= 48).
         let mut total: u64 = 0;
