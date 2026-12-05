@@ -63,8 +63,42 @@ unsafe fn decode_cjk_main_avx2(bytes: &[u8], mut pos: usize, dst: *mut u16) -> (
             written += 8;
         }
 
-        let (b2, c2) = decode_cjk_main_ssse3(bytes, pos, dst.add(written));
-        (pos - start + b2, written + c2)
+        // Inline 16-byte SSSE3/AVX tail reusing the same SIMD constants (avoids
+        // an extra call + duplicate .rodata constant loads on short blocks).
+        let v_e4_128 = _mm256_castsi256_si128(v_e4);
+        let v_ea_128 = _mm256_castsi256_si128(v_ea);
+        let v_b7_128 = _mm256_castsi256_si128(v_b7);
+        let v_0f_128 = _mm256_castsi256_si128(v_0f);
+        let v_3f_128 = _mm256_castsi256_si128(v_3f);
+
+        while pos + 16 <= len {
+            let raw = _mm_loadu_si128(bytes.as_ptr().add(pos) as *const __m128i);
+            let s0 = _mm_shuffle_epi8(raw, shuf0_128);
+            let s1 = _mm_shuffle_epi8(raw, shuf1_128);
+            let s2 = _mm_shuffle_epi8(raw, shuf2_128);
+
+            let ge_e5 = _mm_cmpgt_epi16(s0, v_e4_128);
+            let le_e9 = _mm_cmpgt_epi16(v_ea_128, s0);
+            let in_e5_e9 = _mm_and_si128(ge_e5, le_e9);
+            let is_e4 = _mm_cmpeq_epi16(s0, v_e4_128);
+            let ge_b8 = _mm_cmpgt_epi16(s1, v_b7_128);
+            let ok = _mm_or_si128(in_e5_e9, _mm_and_si128(is_e4, ge_b8));
+
+            if (_mm_movemask_epi8(ok) & 0xFF) != 0xFF {
+                break;
+            }
+
+            let n0 = _mm_slli_epi16::<12>(_mm_and_si128(s0, v_0f_128));
+            let n1 = _mm_slli_epi16::<6>(_mm_and_si128(s1, v_3f_128));
+            let n2 = _mm_and_si128(s2, v_3f_128);
+            let cp = _mm_or_si128(_mm_or_si128(n0, n1), n2);
+            _mm_storel_epi64(dst.add(written) as *mut __m128i, cp);
+
+            pos += 12;
+            written += 4;
+        }
+
+        (pos - start, written)
     }
 }
 

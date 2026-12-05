@@ -34,8 +34,8 @@ const IS_WORD: u32 = 1 << 31;
 pub(crate) const NO_TAG: u8 = 0xFF;
 pub(crate) const NO_TAG_SHIFTED: u32 = (NO_TAG as u32) << 24;
 
-/// Blocked Bloom filter: 65,536 × u64 = 512 KiB (k=3 bits -> ~0.17% FPR, fewer shift ops).
-const BLOOM_BITS_LOG2: u32 = 16;
+/// Blocked Bloom filter: 32,768 × u64 = 256 KiB (k=3 bits -> ~1.1% FPR, 2x smaller L2 footprint).
+const BLOOM_BITS_LOG2: u32 = 15;
 const BLOOM_WORDS: usize = 1 << BLOOM_BITS_LOG2;
 const BLOOM_SHIFT: u32 = 64 - BLOOM_BITS_LOG2;
 
@@ -53,7 +53,7 @@ fn bloom_mask(h: u64) -> u64 {
 
 #[inline(always)]
 fn d2_slot_from_hash(h: u64) -> usize {
-    // Bits 24..42 (18 bits), disjoint from bloom word (bits 48..64) and bloom bits (0..18).
+    // Bits 24..42 (18 bits), disjoint from bloom word (bits 49..64) and bloom bits (0..18).
     ((h >> 24) as usize) & D2_MASK
 }
 
@@ -159,7 +159,8 @@ impl D2Slot {
     }
 }
 
-/// Depth-3+ value entry: 8 bytes.
+/// Depth-3+ AoS edge entry: 12 bytes (`log_prob`, `meta`, `ch`) so matching
+/// a character and reading its value touch a single cache line.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub(crate) struct D3Val {
@@ -169,6 +170,8 @@ pub(crate) struct D3Val {
     /// Bits 18..24: 6-bit `tag_id` (0..63)
     /// Bits 0..18: `node_id` (`0` = leaf; `1..=195416` = index into `d3_offsets`)
     pub(crate) meta: u32,
+    pub(crate) ch: u16,
+    _pad: u16,
 }
 
 impl D3Val {
@@ -218,8 +221,7 @@ pub(crate) struct StaticDict {
     d2_bloom: Box<[u64; BLOOM_WORDS]>,
     d2_slots: Box<[D2Slot; D2_SLOTS]>,
     d3_offsets: Vec<u32>,
-    d3_chars: Vec<u16>,
-    d3_vals: Vec<D3Val>,
+    d3_edges: Vec<D3Val>,
     tags: Vec<Box<str>>,
     pub(crate) total: usize,
     pub(crate) log_total: f64,
@@ -434,8 +436,7 @@ impl StaticDict {
             d3_offsets[i + 1] += d3_offsets[i];
         }
         let m = d3_offsets[total_internal] as usize;
-        let mut d3_chars = vec![0u16; m];
-        let mut d3_vals = vec![D3Val::default(); m];
+        let mut d3_edges = vec![D3Val::default(); m];
         let mut cursor = d3_offsets[..total_internal].to_vec();
 
         for e in &temp_edges {
@@ -443,40 +444,19 @@ impl StaticDict {
             let dst = cursor[p] as usize;
             cursor[p] += 1;
             let child = remap(e.child);
-            d3_chars[dst] = e.ch;
-            d3_vals[dst] = D3Val {
+            d3_edges[dst] = D3Val {
                 log_prob: e.log_prob,
                 meta: e.flags_and_tag | child,
+                ch: e.ch,
+                _pad: 0,
             };
         }
 
         for p in 1..total_internal {
             let start = d3_offsets[p] as usize;
             let end = d3_offsets[p + 1] as usize;
-            let len = end - start;
-            if len <= 1 {
-                continue;
-            }
-            if len <= 32 {
-                for i in (start + 1)..end {
-                    let ch = d3_chars[i];
-                    let val = d3_vals[i];
-                    let mut j = i;
-                    while j > start && d3_chars[j - 1] > ch {
-                        d3_chars[j] = d3_chars[j - 1];
-                        d3_vals[j] = d3_vals[j - 1];
-                        j -= 1;
-                    }
-                    d3_chars[j] = ch;
-                    d3_vals[j] = val;
-                }
-            } else {
-                let mut pairs: Vec<(u16, D3Val)> = (start..end).map(|i| (d3_chars[i], d3_vals[i])).collect();
-                pairs.sort_unstable_by_key(|&(c, _)| c);
-                for (i, (c, v)) in pairs.into_iter().enumerate() {
-                    d3_chars[start + i] = c;
-                    d3_vals[start + i] = v;
-                }
+            if end - start > 1 {
+                d3_edges[start..end].sort_unstable_by_key(|e| e.ch);
             }
         }
 
@@ -490,8 +470,7 @@ impl StaticDict {
             d2_bloom,
             d2_slots,
             d3_offsets,
-            d3_chars,
-            d3_vals,
+            d3_edges,
             tags,
             total,
             log_total,
@@ -573,20 +552,16 @@ impl StaticDict {
         let len = end - start;
         if len <= 8 {
             for i in start..end {
-                let c = unsafe { *self.d3_chars.get_unchecked(i) };
-                if c >= ch {
-                    return if c == ch {
-                        Some(unsafe { *self.d3_vals.get_unchecked(i) })
-                    } else {
-                        None
-                    };
+                let edge = unsafe { *self.d3_edges.get_unchecked(i) };
+                if edge.ch >= ch {
+                    return if edge.ch == ch { Some(edge) } else { None };
                 }
             }
             None
         } else {
-            let slice = unsafe { self.d3_chars.get_unchecked(start..end) };
-            match slice.binary_search(&ch) {
-                Ok(off) => Some(unsafe { *self.d3_vals.get_unchecked(start + off) }),
+            let slice = unsafe { self.d3_edges.get_unchecked(start..end) };
+            match slice.binary_search_by_key(&ch, |e| e.ch) {
+                Ok(off) => Some(unsafe { *slice.get_unchecked(off) }),
                 Err(_) => None,
             }
         }

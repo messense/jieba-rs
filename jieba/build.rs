@@ -7,6 +7,8 @@ use std::path::Path;
 const NUM_POS: usize = 4;
 const NUM_TAGS: usize = 64;
 const NUM_STATES: usize = NUM_POS * NUM_TAGS;
+const HALF_STATES: usize = NUM_STATES / 2;
+const CHAR_INDEX_LEN: usize = 0x1_0000;
 const MIN_FLOAT_F32: f32 = -1.0e20;
 
 #[inline]
@@ -24,7 +26,10 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
 
     let mut tags: Vec<&str> = Vec::new();
     let mut start_prob = [MIN_FLOAT_F32; NUM_STATES];
-    let mut trans_entries: Vec<(u8, u8, f32)> = Vec::with_capacity(6000);
+    // Half-size dense transition table: `to` in {B=0, S=3} only transitions from
+    // {E=2, S=3} (states 128..256), while {M=1, E=2} only transitions from
+    // {B=0, M=1} (states 0..128), so `from & 127` uniquely indexes each row.
+    let mut trans_prob = vec![[MIN_FLOAT_F32; HALF_STATES]; NUM_STATES];
     let mut emit_prob: HashMap<char, Vec<(u8, f32)>> = HashMap::with_capacity(10_000);
     let mut char_state_tab: HashMap<char, Vec<u8>> = HashMap::with_capacity(10_000);
 
@@ -75,7 +80,14 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
                     let to_pos: usize = parts.next().unwrap().parse().unwrap();
                     let to_tag: usize = parts.next().unwrap().parse().unwrap();
                     let prob: f64 = parts.next().unwrap().parse().unwrap();
-                    trans_entries.push((state_idx(to_pos, to_tag), from, clamp_f32(prob)));
+                    let to = state_idx(to_pos, to_tag) as usize;
+                    let valid_prev = match to_pos {
+                        0 | 3 => matches!(from_pos, 2 | 3),
+                        1 | 2 => matches!(from_pos, 0 | 1),
+                        _ => false,
+                    };
+                    assert!(valid_prev, "unexpected POS transition pos {from_pos} -> {to_pos}");
+                    trans_prob[to][(from as usize) & (HALF_STATES - 1)] = clamp_f32(prob);
                 }
             }
             "emit" => {
@@ -153,7 +165,7 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
     // Row 0 is the empty sentinel row.
     let mut rows_meta: Vec<(u32, [u16; NUM_POS + 1])> = Vec::with_capacity(all_rows.len() + 1);
     rows_meta.push((0, [0; NUM_POS + 1]));
-    let mut bmp_chars: Vec<u16> = Vec::with_capacity(all_rows.len());
+    let mut char_index: Vec<u16> = vec![0u16; CHAR_INDEX_LEN];
 
     for (ch, pairs) in all_rows {
         assert!(ch < 0x1_0000, "unexpected non-BMP char in posseg.txt: U+{ch:X}");
@@ -162,30 +174,29 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
         for pos in 0..NUM_POS {
             bounds[pos + 1] = pairs.partition_point(|&(s, _)| (s as usize) / NUM_TAGS <= pos) as u16;
         }
+        let row_idx = rows_meta.len() as u16;
         rows_meta.push((start, bounds));
-        bmp_chars.push(ch as u16);
+        char_index[ch as usize] = row_idx;
         for (s, em) in pairs {
             states_flat.push(s);
             emits_flat.push(em);
         }
     }
 
-    // Binary layout (all little-endian, 4-byte aligned sections):
-    // Header:
-    //   [0..4]   u32 n_trans
-    //   [4..8]   u32 n_rows (including sentinel row 0; bmp_chars has n_rows - 1)
-    //   [8..12]  u32 n_pairs (len of states_flat & emits_flat)
-    //   [12..16] u32 tags_byte_len (null-separated or length-prefixed, padded to 4)
+    // Binary layout (all little-endian, 4-byte aligned sections for zero-copy load):
+    // Header (16 bytes):
+    //   [0..4]   u32 n_rows (including sentinel row 0)
+    //   [4..8]   u32 n_pairs (len of states_flat & emits_flat)
+    //   [8..12]  u32 tags_byte_len
+    //   [12..16] u32 reserved (0)
     // Sections (each 4-byte aligned):
-    //   1. start_prob: [f32; 256] (1024 bytes)
-    //   2. emits_flat: [f32; n_pairs]
-    //   3. rows_meta:  [(u32, [u16; 5], u16 pad); n_rows] (16 bytes each? No: u32 + [u16; 4] = 12 bytes! bounds[0] is always 0!)
-    //      Wait: bounds[0] is always 0, so store (start: u32, b1: u16, b2: u16, b3: u16, b4: u16) = 12 bytes (4-byte aligned!).
-    //   4. trans_probs: [f32; n_trans]
-    //   5. trans_pairs: [(u8, u8); n_trans] (padded to 4)
-    //   6. bmp_chars:   [u16; n_rows - 1] (padded to 4)
-    //   7. states_flat: [u8; n_pairs] (padded to 4)
-    //   8. tags_bytes:  [len: u8, bytes...] × 64 (padded to 4)
+    //   1. start_prob: [f32; 256] (1 KiB)
+    //   2. trans_prob: [[f32; 128]; 256] (128 KiB)
+    //   3. emits_flat: [f32; n_pairs]
+    //   4. rows_meta:  [(u32, [u16; 4]); n_rows] (12 bytes each)
+    //   5. char_index: [u16; 65536] (128 KiB)
+    //   6. states_flat: [u8; n_pairs] (padded to 4)
+    //   7. tags_bytes:  [len: u8, bytes...] × 64 (padded to 4)
 
     let mut tags_buf = Vec::new();
     for tag in &tags {
@@ -193,52 +204,47 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
         tags_buf.extend_from_slice(tag.as_bytes());
     }
 
-    let mut buf: Vec<u8> = Vec::with_capacity(650_000);
+    let mut buf: Vec<u8> = Vec::with_capacity(900_000);
     let pad4 = |b: &mut Vec<u8>| {
         while !b.len().is_multiple_of(4) {
             b.push(0);
         }
     };
 
-    buf.extend_from_slice(&(trans_entries.len() as u32).to_le_bytes());
     buf.extend_from_slice(&(rows_meta.len() as u32).to_le_bytes());
     buf.extend_from_slice(&(states_flat.len() as u32).to_le_bytes());
     buf.extend_from_slice(&(tags_buf.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
 
     // 1. start_prob
     for &p in &start_prob {
         buf.extend_from_slice(&p.to_le_bytes());
     }
-    // 2. emits_flat
+    // 2. trans_prob (half-matrix: 256 × 128 × f32)
+    for row in &trans_prob {
+        for &p in row {
+            buf.extend_from_slice(&p.to_le_bytes());
+        }
+    }
+    // 3. emits_flat
     for &em in &emits_flat {
         buf.extend_from_slice(&em.to_le_bytes());
     }
-    // 3. rows_meta (12 bytes each: start: u32, bounds[1..5]: [u16; 4])
+    // 4. rows_meta (12 bytes each: start: u32, bounds[1..5]: [u16; 4])
     for &(start, bounds) in &rows_meta {
         buf.extend_from_slice(&start.to_le_bytes());
         for &b in &bounds[1..=NUM_POS] {
             buf.extend_from_slice(&b.to_le_bytes());
         }
     }
-    // 4. trans_probs
-    for &(_, _, prob) in &trans_entries {
-        buf.extend_from_slice(&prob.to_le_bytes());
+    // 5. char_index (65536 × u16)
+    for &row_idx in &char_index {
+        buf.extend_from_slice(&row_idx.to_le_bytes());
     }
-    // 5. trans_pairs
-    for &(to, from, _) in &trans_entries {
-        buf.push(to);
-        buf.push(from);
-    }
-    pad4(&mut buf);
-    // 6. bmp_chars
-    for &ch in &bmp_chars {
-        buf.extend_from_slice(&ch.to_le_bytes());
-    }
-    pad4(&mut buf);
-    // 7. states_flat
+    // 6. states_flat
     buf.extend_from_slice(&states_flat);
     pad4(&mut buf);
-    // 8. tags
+    // 7. tags
     buf.extend_from_slice(&tags_buf);
     pad4(&mut buf);
 

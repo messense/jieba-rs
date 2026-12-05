@@ -240,8 +240,47 @@ fn emit_path<'a>(
     }
 }
 
-/// Cut a Han run `chars` (`len >= 2`) of `text` with byte offset mapper `byte_at`.
+/// Forward pass + backtrack into caller-provided stack `best_path[..chars.len()]`
+/// (requires `chars.len() <= 64`). Marked `#[inline(never)]` so Viterbi SIMD code
+/// is emitted once per `HmmParams` rather than duplicated per caller closure.
 #[inline(always)]
+fn viterbi_decode_stack_u16<P: HmmParams>(chars: &[u16], params: &P, best_path: &mut [State]) {
+    use std::mem::MaybeUninit;
+    const STACK_MAX: usize = 64;
+    let c_len = chars.len();
+    debug_assert!(c_len <= STACK_MAX && best_path.len() >= c_len);
+    let mut prev_bits = [MaybeUninit::<u8>::uninit(); STACK_MAX];
+    // SAFETY: `viterbi_forward_u16` only writes `prev_bits[1..c_len]` and never reads it.
+    let prev_slice = unsafe { std::slice::from_raw_parts_mut(prev_bits.as_mut_ptr() as *mut u8, c_len) };
+    let mut curr = viterbi_forward_u16(chars, params, prev_slice);
+    unsafe { *best_path.get_unchecked_mut(c_len - 1) = curr };
+    for t in (1..c_len).rev() {
+        curr = prev_state_from_mask(unsafe { *prev_slice.get_unchecked(t) }, curr);
+        unsafe { *best_path.get_unchecked_mut(t - 1) = curr };
+    }
+}
+
+/// Heap-backed Viterbi forward pass + backtrack for long Han runs (`> 64` chars).
+#[cold]
+#[inline(never)]
+fn viterbi_decode_heap_u16<P: HmmParams>(chars: &[u16], params: &P, hmm_context: &mut HmmContext) {
+    let c_len = chars.len();
+    if hmm_context.prev_bits.len() < c_len {
+        hmm_context.prev_bits.resize(c_len, 0);
+    }
+    if hmm_context.best_path.len() < c_len {
+        hmm_context.best_path.resize(c_len, State::Begin);
+    }
+    let mut curr = viterbi_forward_u16(chars, params, &mut hmm_context.prev_bits[..c_len]);
+    hmm_context.best_path[c_len - 1] = curr;
+    for t in (1..c_len).rev() {
+        curr = prev_state_from_mask(hmm_context.prev_bits[t], curr);
+        hmm_context.best_path[t - 1] = curr;
+    }
+}
+
+/// Cut a Han run `chars` (`len >= 2`) of `text` with byte offset mapper `byte_at`.
+#[inline]
 fn cut_han_run_u16<'a, P: HmmParams>(
     text: &'a str,
     chars: &[u16],
@@ -329,34 +368,15 @@ fn cut_han_run_u16<'a, P: HmmParams>(
     const STACK_MAX: usize = 64;
     if c_len <= STACK_MAX {
         use std::mem::MaybeUninit;
-        let mut prev_bits = [MaybeUninit::<u8>::uninit(); STACK_MAX];
         let mut best_path = [MaybeUninit::<State>::uninit(); STACK_MAX];
-        // SAFETY: `viterbi_forward_u16` only writes `prev_bits[1..c_len]` and never reads it.
-        let prev_slice = unsafe { std::slice::from_raw_parts_mut(prev_bits.as_mut_ptr() as *mut u8, c_len) };
-        let mut curr = viterbi_forward_u16(chars, params, prev_slice);
-        best_path[c_len - 1].write(curr);
-        for t in (1..c_len).rev() {
-            curr = prev_state_from_mask(unsafe { *prev_slice.get_unchecked(t) }, curr);
-            best_path[t - 1].write(curr);
-        }
-        // SAFETY: all `0..c_len` entries of `best_path` were written above.
-        let path_slice = unsafe { std::slice::from_raw_parts(best_path.as_ptr() as *const State, c_len) };
+        // SAFETY: `viterbi_decode_stack_u16` writes every element in `0..c_len`.
+        let path_slice = unsafe { std::slice::from_raw_parts_mut(best_path.as_mut_ptr() as *mut State, c_len) };
+        viterbi_decode_stack_u16(chars, params, path_slice);
         emit_path(text, path_slice, c_len, byte_at, words);
         return;
     }
 
-    if hmm_context.prev_bits.len() < c_len {
-        hmm_context.prev_bits.resize(c_len, 0);
-    }
-    if hmm_context.best_path.len() < c_len {
-        hmm_context.best_path.resize(c_len, State::Begin);
-    }
-    let mut curr = viterbi_forward_u16(chars, params, &mut hmm_context.prev_bits[..c_len]);
-    hmm_context.best_path[c_len - 1] = curr;
-    for t in (1..c_len).rev() {
-        curr = prev_state_from_mask(hmm_context.prev_bits[t], curr);
-        hmm_context.best_path[t - 1] = curr;
-    }
+    viterbi_decode_heap_u16(chars, params, hmm_context);
     emit_path(text, &hmm_context.best_path[..c_len], c_len, byte_at, words);
 }
 

@@ -9,6 +9,7 @@ const MIN_FLOAT: f32 = -1.0e20;
 const NUM_POS: usize = 4; // B=0, M=1, E=2, S=3
 const NUM_TAGS: usize = 64;
 const NUM_STATES: usize = NUM_POS * NUM_TAGS;
+const HALF_STATES: usize = NUM_STATES / 2;
 
 /// Positions that may precede each position: B after {E, S}, M and E after
 /// {B, M}, S after {E, S}. The transition table only ever contains these pairs,
@@ -50,9 +51,24 @@ static POSSEG_ALIGNED: AlignedBytes<{ POSSEG_RAW.len() }> =
     AlignedBytes(*include_bytes!(concat!(env!("OUT_DIR"), "/posseg.bin")));
 
 #[cfg(target_endian = "little")]
+type StartSlice = &'static [f32; NUM_STATES];
+#[cfg(not(target_endian = "little"))]
+type StartSlice = [f32; NUM_STATES];
+
+#[cfg(target_endian = "little")]
+type TransTable = &'static [[f32; HALF_STATES]; NUM_STATES];
+#[cfg(not(target_endian = "little"))]
+type TransTable = Box<[[f32; HALF_STATES]; NUM_STATES]>;
+
+#[cfg(target_endian = "little")]
 type EmitsSlice = &'static [f32];
 #[cfg(not(target_endian = "little"))]
 type EmitsSlice = Vec<f32>;
+
+#[cfg(target_endian = "little")]
+type CharIndexTable = &'static [u16; CHAR_INDEX_LEN];
+#[cfg(not(target_endian = "little"))]
+type CharIndexTable = Box<[u16; CHAR_INDEX_LEN]>;
 
 #[cfg(target_endian = "little")]
 type RowsSlice = &'static [CharStates];
@@ -61,18 +77,18 @@ type RowsSlice = Vec<CharStates>;
 
 pub(crate) struct PossegData {
     tags: [&'static str; NUM_TAGS],
-    start_prob: [f32; NUM_STATES],
-    /// Dense 256×256 transition matrix, transposed: `trans_prob[to][from]`
-    /// is the log-prob, so the Viterbi step, which scans predecessors of one
-    /// state, walks a single row.
-    trans_prob: Box<[[f32; NUM_STATES]; NUM_STATES]>,
+    start_prob: StartSlice,
+    /// Half-width 256×128 transition matrix, transposed: `trans_prob[to][from & 127]`
+    /// is the log-prob (`PREV_POS` restricts `from` to `{E,S}` = `128..256` for
+    /// `{B,S}` and `{B,M}` = `0..128` for `{M,E}`).
+    trans_prob: TransTable,
     /// Per character: the states it can take, each paired with its emission
     /// log-prob, so the Viterbi pass does a single lookup per character.
     states: &'static [u8],
     emits: EmitsSlice,
     /// Row of each BMP character, an index into `rows`; 0 is the empty row,
     /// for characters the model has never seen.
-    char_index: Box<[u16; CHAR_INDEX_LEN]>,
+    char_index: CharIndexTable,
     rows: RowsSlice,
 }
 
@@ -95,32 +111,52 @@ fn read_u32(bytes: &[u8], off: usize) -> u32 {
 /// Build the runtime POS model from the precompiled binary blob, bypassing the cache.
 pub(crate) fn load_posseg_data() -> PossegData {
     let bytes: &'static [u8] = &POSSEG_ALIGNED.0;
-    let n_trans = read_u32(bytes, 0) as usize;
-    let n_rows = read_u32(bytes, 4) as usize;
-    let n_pairs = read_u32(bytes, 8) as usize;
-    let tags_len = read_u32(bytes, 12) as usize;
+    let n_rows = read_u32(bytes, 0) as usize;
+    let n_pairs = read_u32(bytes, 4) as usize;
+    let tags_len = read_u32(bytes, 8) as usize;
 
     let mut off = 16;
 
     // 1. start_prob: [f32; 256]
     let start_bytes = &bytes[off..off + NUM_STATES * 4];
-    let mut start_prob = [MIN_FLOAT; NUM_STATES];
     #[cfg(target_endian = "little")]
-    {
+    let start_prob: &'static [f32; NUM_STATES] = {
         // SAFETY: `POSSEG_ALIGNED` is 4-byte aligned, `off` is a multiple of 4,
         // and `start_bytes.len() == NUM_STATES * 4`.
-        let src = unsafe { std::slice::from_raw_parts(start_bytes.as_ptr() as *const f32, NUM_STATES) };
-        start_prob.copy_from_slice(src);
-    }
+        unsafe { &*(start_bytes.as_ptr() as *const [f32; NUM_STATES]) }
+    };
     #[cfg(not(target_endian = "little"))]
-    {
-        for (dst, chunk) in start_prob.iter_mut().zip(start_bytes.chunks_exact(4)) {
+    let start_prob: [f32; NUM_STATES] = {
+        let mut arr = [MIN_FLOAT; NUM_STATES];
+        for (dst, chunk) in arr.iter_mut().zip(start_bytes.chunks_exact(4)) {
             *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-    }
+        arr
+    };
     off += NUM_STATES * 4;
 
-    // 2. emits_flat: [f32; n_pairs]
+    // 2. trans_prob: [[f32; 128]; 256]
+    let trans_bytes = &bytes[off..off + NUM_STATES * HALF_STATES * 4];
+    #[cfg(target_endian = "little")]
+    let trans_prob: &'static [[f32; HALF_STATES]; NUM_STATES] = {
+        // SAFETY: `POSSEG_ALIGNED` is 4-byte aligned, `off` is a multiple of 4,
+        // and `trans_bytes.len() == NUM_STATES * HALF_STATES * 4`.
+        unsafe { &*(trans_bytes.as_ptr() as *const [[f32; HALF_STATES]; NUM_STATES]) }
+    };
+    #[cfg(not(target_endian = "little"))]
+    let trans_prob: Box<[[f32; HALF_STATES]; NUM_STATES]> = {
+        let mut tbl: Box<[[f32; HALF_STATES]; NUM_STATES]> = vec![[MIN_FLOAT; HALF_STATES]; NUM_STATES]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        for (i, c) in trans_bytes.chunks_exact(4).enumerate() {
+            tbl[i / HALF_STATES][i % HALF_STATES] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        tbl
+    };
+    off += NUM_STATES * HALF_STATES * 4;
+
+    // 3. emits_flat: [f32; n_pairs]
     let emits_bytes = &bytes[off..off + n_pairs * 4];
     #[cfg(target_endian = "little")]
     let emits: &'static [f32] = {
@@ -135,7 +171,7 @@ pub(crate) fn load_posseg_data() -> PossegData {
         .collect();
     off += n_pairs * 4;
 
-    // 3. rows_meta: [CharStates; n_rows] (12 bytes each, 4-byte aligned)
+    // 4. rows_meta: [CharStates; n_rows] (12 bytes each, 4-byte aligned)
     let rows_bytes = &bytes[off..off + n_rows * 12];
     #[cfg(target_endian = "little")]
     let rows: &'static [CharStates] = {
@@ -159,77 +195,37 @@ pub(crate) fn load_posseg_data() -> PossegData {
         .collect();
     off += n_rows * 12;
 
-    // 4. trans_probs: [f32; n_trans]
-    let trans_probs_bytes = &bytes[off..off + n_trans * 4];
-    off += n_trans * 4;
-
-    // 5. trans_pairs: [(u8, u8); n_trans]
-    let trans_pairs_bytes = &bytes[off..off + n_trans * 2];
-    off += align4(n_trans * 2);
-
-    let mut trans_prob: Box<[[f32; NUM_STATES]; NUM_STATES]> = vec![[MIN_FLOAT; NUM_STATES]; NUM_STATES]
-        .into_boxed_slice()
-        .try_into()
-        .unwrap();
+    // 5. char_index: [u16; 65536]
+    let char_index_bytes = &bytes[off..off + CHAR_INDEX_LEN * 2];
     #[cfg(target_endian = "little")]
-    {
-        // SAFETY: 4-byte aligned slice of `n_trans` little-endian `f32`s.
-        let tprobs = unsafe { std::slice::from_raw_parts(trans_probs_bytes.as_ptr() as *const f32, n_trans) };
-        for (i, &prob) in tprobs.iter().enumerate() {
-            let to = trans_pairs_bytes[i * 2] as usize;
-            let from = trans_pairs_bytes[i * 2 + 1] as usize;
-            trans_prob[to][from] = prob;
-        }
-    }
+    let char_index: &'static [u16; CHAR_INDEX_LEN] = {
+        // SAFETY: `POSSEG_ALIGNED` is 4-byte aligned (thus 2-byte aligned), `off` is
+        // a multiple of 4, and `char_index_bytes.len() == CHAR_INDEX_LEN * 2`.
+        unsafe { &*(char_index_bytes.as_ptr() as *const [u16; CHAR_INDEX_LEN]) }
+    };
     #[cfg(not(target_endian = "little"))]
-    {
-        for i in 0..n_trans {
-            let p = f32::from_le_bytes([
-                trans_probs_bytes[i * 4],
-                trans_probs_bytes[i * 4 + 1],
-                trans_probs_bytes[i * 4 + 2],
-                trans_probs_bytes[i * 4 + 3],
-            ]);
-            let to = trans_pairs_bytes[i * 2] as usize;
-            let from = trans_pairs_bytes[i * 2 + 1] as usize;
-            trans_prob[to][from] = p;
+    let char_index: Box<[u16; CHAR_INDEX_LEN]> = {
+        let mut idx: Box<[u16; CHAR_INDEX_LEN]> = vec![0u16; CHAR_INDEX_LEN].into_boxed_slice().try_into().unwrap();
+        for (dst, c) in idx.iter_mut().zip(char_index_bytes.chunks_exact(2)) {
+            *dst = u16::from_le_bytes([c[0], c[1]]);
         }
-    }
+        idx
+    };
+    off += CHAR_INDEX_LEN * 2;
 
-    // 6. bmp_chars: [u16; n_rows - 1]
-    let n_chars = n_rows - 1;
-    let bmp_bytes = &bytes[off..off + n_chars * 2];
-    off += align4(n_chars * 2);
-
-    let mut char_index: Box<[u16; CHAR_INDEX_LEN]> = vec![0u16; CHAR_INDEX_LEN].into_boxed_slice().try_into().unwrap();
-    #[cfg(target_endian = "little")]
-    {
-        // SAFETY: 4-byte aligned (thus 2-byte aligned) slice of `n_chars` little-endian `u16`s.
-        let chars = unsafe { std::slice::from_raw_parts(bmp_bytes.as_ptr() as *const u16, n_chars) };
-        for (i, &ch) in chars.iter().enumerate() {
-            char_index[ch as usize] = (i + 1) as u16;
-        }
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        for (i, c) in bmp_bytes.chunks_exact(2).enumerate() {
-            let ch = u16::from_le_bytes([c[0], c[1]]);
-            char_index[ch as usize] = (i + 1) as u16;
-        }
-    }
-
-    // 7. states_flat: [u8; n_pairs]
+    // 6. states_flat: [u8; n_pairs]
     let states: &'static [u8] = &bytes[off..off + n_pairs];
     off += align4(n_pairs);
 
-    // 8. tags: 64 length-prefixed UTF-8 strings
+    // 7. tags: 64 length-prefixed UTF-8 strings
     let tags_bytes = &bytes[off..off + tags_len];
     let mut tags = [""; NUM_TAGS];
     let mut cursor = 0;
     for slot in &mut tags {
         let len = tags_bytes[cursor] as usize;
         cursor += 1;
-        *slot = std::str::from_utf8(&tags_bytes[cursor..cursor + len]).expect("valid UTF-8 tag");
+        // SAFETY: `build.rs` writes valid UTF-8 slices from `posseg.txt`.
+        *slot = unsafe { std::str::from_utf8_unchecked(&tags_bytes[cursor..cursor + len]) };
         cursor += len;
     }
 
@@ -387,7 +383,7 @@ fn viterbi_posseg(data: &PossegData, scratch: &mut Scratch, mut emit: impl FnMut
 
             for &pp in &PREV_POS[state_pos(si)] {
                 for &(ps, pv) in &live[bounds[pp] as usize..bounds[pp + 1] as usize] {
-                    let tp = trans_from[ps as usize];
+                    let tp = trans_from[(ps as usize) & (HALF_STATES - 1)];
                     if tp <= MIN_FLOAT {
                         continue;
                     }
