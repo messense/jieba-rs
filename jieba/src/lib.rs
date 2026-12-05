@@ -653,6 +653,9 @@ impl Jieba {
     /// ```
     #[cfg(feature = "default-dict")]
     pub fn load_default_dict(&mut self) {
+        if matches!(self.dict, Dict::Static(_)) {
+            return;
+        }
         if let Dict::Dynamic(d) = &self.dict
             && d.records.is_empty()
         {
@@ -3425,6 +3428,8 @@ mod tests {
         assert_eq!(static_jieba.suggest_freq("中出"), 348);
         assert!(static_jieba.suggest_freq("未登录词测试串") >= 1);
         let mut cleared = Jieba::new();
+        cleared.load_default_dict();
+        assert!(cleared.has_word("中国"));
         cleared.clear();
         assert!(!cleared.has_word("中国"));
 

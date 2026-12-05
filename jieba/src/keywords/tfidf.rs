@@ -13,12 +13,20 @@ use crate::Jieba;
 
 flate!(static DEFAULT_IDF: str from "src/data/idf.txt" with zstd);
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 struct HeapNode<'a> {
     tfidf: OrderedFloat<f64>,
     word: &'a str,
     hint: i32,
 }
+
+impl PartialEq for HeapNode<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.tfidf == other.tfidf && self.word == other.word
+    }
+}
+
+impl Eq for HeapNode<'_> {}
 
 impl Ord for HeapNode<'_> {
     fn cmp(&self, other: &HeapNode) -> Ordering {
@@ -472,14 +480,14 @@ impl TfIdf {
         jieba: &Jieba,
         entries: impl Iterator<Item = (&'a str, u64, u64, i32)>,
         cap_hint: usize,
-        inv_total: f64,
+        total_f64: f64,
         top_k: usize,
     ) -> Vec<Keyword> {
         let mut heap = BinaryHeap::with_capacity(top_k.min(cap_hint));
         for (word, tf, h, hint) in entries {
             let idf = self.lookup_idf(word, h);
             let node = HeapNode {
-                tfidf: OrderedFloat(tf as f64 * idf * inv_total),
+                tfidf: OrderedFloat(tf as f64 * idf / total_f64),
                 word,
                 hint,
             };
@@ -519,12 +527,11 @@ impl TfIdf {
             });
         }
         let total: u64 = map.values().map(|v| v.0).sum();
-        let inv_total = 1.0 / (total as f64);
         self.collect_top_k_heap(
             jieba,
             map.iter().map(|(&word, &(tf, h, hint))| (word, tf, h, hint)),
             map.len(),
-            inv_total,
+            total as f64,
             top_k,
         )
     }
@@ -669,7 +676,7 @@ impl KeywordExtract for TfIdf {
         if small_len == 0 {
             return Vec::new();
         }
-        let inv_total = 1.0 / (total as f64);
+        let total_f64 = total as f64;
 
         const SMALL_TOP: usize = 16;
         if top_k <= SMALL_TOP {
@@ -682,7 +689,7 @@ impl KeywordExtract for TfIdf {
             for &(word, tf, h, hint) in &small_entries[..small_len] {
                 let idf = self.lookup_idf(word, h);
                 let node = HeapNode {
-                    tfidf: OrderedFloat(tf as f64 * idf * inv_total),
+                    tfidf: OrderedFloat(tf as f64 * idf / total_f64),
                     word,
                     hint,
                 };
@@ -703,7 +710,7 @@ impl KeywordExtract for TfIdf {
             jieba,
             small_entries[..small_len].iter().copied(),
             small_len,
-            inv_total,
+            total_f64,
             top_k,
         )
     }
@@ -782,7 +789,19 @@ mod tests {
         assert_eq!(top20_pos.len(), 20);
         assert!(top20_pos.iter().all(|k| matches!(k.tag.as_str(), "n" | "ns" | "nt")));
 
-        // Exercise Debug, >256B word, 3/12-byte inline keys, and empty post-filter result.
+        // Exercise Debug, >256B word, 3/12-byte inline keys, HeapNode Eq, and empty post-filter result.
+        assert_eq!(
+            HeapNode {
+                tfidf: OrderedFloat(1.0),
+                word: "a",
+                hint: 1,
+            },
+            HeapNode {
+                tfidf: OrderedFloat(1.0),
+                word: "a",
+                hint: 2,
+            }
+        );
         assert!(format!("{extractor:?}").contains("StaticIdf"));
         let long_ascii = "A".repeat(260);
         let misc = format!("中华人民共和国 {long_ascii} 北京大学 人工智能技术");
