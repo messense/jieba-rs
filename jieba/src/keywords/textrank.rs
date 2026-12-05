@@ -735,4 +735,43 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_extract_keywords_large_spilled_graph() {
+        let jieba = Jieba::new();
+        let extractor = TextRank::default();
+        // >128 distinct keywords and >512 total tokens to cover both dense & sparse spill paths.
+        let weicheng = include_str!("../../../examples/weicheng/src/weicheng.txt");
+        let excerpt: String = weicheng.lines().take(25).collect::<Vec<_>>().join("\n");
+
+        let top5 = extractor.extract_keywords(&jieba, &excerpt, 5, vec![]);
+        assert_eq!(top5.len(), 5);
+        assert!(top5.windows(2).all(|w| w[0].weight >= w[1].weight));
+
+        let top25 = extractor.extract_keywords(&jieba, &excerpt, 25, vec![]);
+        assert_eq!(top25.len(), 25);
+        assert_eq!(
+            top25[..5].iter().map(|k| k.keyword.as_str()).collect::<Vec<_>>(),
+            top5.iter().map(|k| k.keyword.as_str()).collect::<Vec<_>>()
+        );
+
+        let top10_pos = extractor.extract_keywords(&jieba, &excerpt, 10, vec!["n".to_string(), "nr".to_string()]);
+        assert_eq!(top10_pos.len(), 10);
+        assert!(top10_pos.iter().all(|k| matches!(k.tag.as_str(), "n" | "nr")));
+
+        // Medium graph (32 < unique <= 64, tokens <= 256) -> exercises SMALL_SCRATCH path.
+        let medium = weicheng.lines().nth(4).unwrap();
+        let med_kw = extractor.extract_keywords(&jieba, medium, 200, vec![]);
+        assert!(
+            med_kw.len() > 32 && med_kw.len() <= 64,
+            "expected 33..=64 unique keywords, got {}",
+            med_kw.len()
+        );
+
+        // Many tokens (> 512) with few unique words (< 128) -> exercises token-count spill path.
+        let repeated = "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。".repeat(45);
+        let rep_kw = extractor.extract_keywords(&jieba, &repeated, 5, vec![]);
+        assert!(!rep_kw.is_empty());
+    }
 }
