@@ -20,6 +20,7 @@ pub(crate) fn hash_str(s: &str) -> u64 {
 /// `buf[len - 1]` is worst according to `T::Ord` where smaller means better).
 #[inline(always)]
 pub(crate) fn insert_top_small<T: Ord + Copy>(buf: &mut [T], len: &mut usize, top_k: usize, node: T) {
+    debug_assert!(top_k > 0 && top_k <= buf.len());
     let l = *len;
     if l < top_k {
         let mut i = l;

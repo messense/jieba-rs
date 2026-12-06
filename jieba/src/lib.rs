@@ -2366,23 +2366,6 @@ impl Jieba {
         });
     }
 
-    /// Returns the POS tag of `word`.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn tag_of<'a>(&'a self, word: &str) -> &'a str {
-        match &self.dict {
-            #[cfg(feature = "default-dict")]
-            Dict::Static(sd) => match sd.get_str(word) {
-                Some((_, tag_id)) => sd.tag_str(tag_id),
-                None => self.guess_tag(word),
-            },
-            Dict::Dynamic(dd) => match dd.trie.get(word) {
-                Some(word_id) => &dd.tags[dd.records[word_id as usize].tag as usize],
-                None => self.guess_tag(word),
-            },
-        }
-    }
-
     /// Guess the POS tag for an OOV word.
     fn guess_tag(&self, word: &str) -> &'static str {
         let mut eng = 0usize;

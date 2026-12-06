@@ -13,6 +13,10 @@ const MIN_FLOAT_F32: f32 = -1.0e20;
 
 #[inline]
 fn state_idx(pos: usize, tag: usize) -> u8 {
+    assert!(
+        pos < NUM_POS && tag < NUM_TAGS,
+        "POS state out of range: pos={pos}, tag={tag}"
+    );
     (pos * NUM_TAGS + tag) as u8
 }
 

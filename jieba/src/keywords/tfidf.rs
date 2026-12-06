@@ -156,7 +156,7 @@ impl StaticIdf {
     fn build(dict: &'static str) -> Self {
         let base = dict.as_ptr() as usize;
         let est_lines = bytecount::count(dict.as_bytes(), b'\n') + 1;
-        let cap = (est_lines * 10 / 7).next_power_of_two();
+        let cap = (est_lines * 10 / 7 + 1).next_power_of_two();
         let mask = cap - 1;
         let mut slots = vec![IdfSlot::EMPTY; cap];
         let mut idfs: Vec<OrderedFloat<f64>> = Vec::with_capacity(est_lines);
@@ -168,7 +168,7 @@ impl StaticIdf {
             {
                 let wbytes = word.as_bytes();
                 let len = wbytes.len();
-                debug_assert!(len > 0 && len < 256);
+                assert!(len > 0 && len < 256, "IDF word length out of range: {len}");
                 let h = hash_str(word);
                 let mut i = (h as usize) & mask;
                 if len <= INLINE_KEY_MAX {
@@ -193,7 +193,7 @@ impl StaticIdf {
                         i = (i + 1) & mask;
                     }
                 } else {
-                    let off = (word.as_ptr() as usize - base) as u32;
+                    let off = u32::try_from(word.as_ptr() as usize - base).expect("IDF dict exceeds 4 GiB");
                     let hash_hi = (h >> 32) as u32;
                     loop {
                         let s = slots[i];
