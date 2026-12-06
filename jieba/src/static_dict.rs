@@ -161,8 +161,6 @@ pub(crate) struct D2Slot {
     pub(crate) log_prob: f64,
 }
 
-pub(crate) type D2Val = D2Slot;
-
 impl D2Slot {
     #[inline(always)]
     pub(crate) fn is_word(self) -> bool {
@@ -318,6 +316,7 @@ impl StaticDict {
         let mut d2_bloom: Box<[u64; BLOOM_WORDS]> = vec![0u64; BLOOM_WORDS].into_boxed_slice().try_into().unwrap();
         let mut d2_slots: Box<[D2Slot; D2_SLOTS]> =
             vec![D2Slot::default(); D2_SLOTS].into_boxed_slice().try_into().unwrap();
+        let mut d2_inserted: usize = 0;
 
         struct TempEdge {
             parent: u32,
@@ -385,6 +384,8 @@ impl StaticDict {
                     break;
                 }
                 if k == 0 {
+                    d2_inserted += 1;
+                    assert!(d2_inserted < D2_SLOTS, "d2_slots table full");
                     d2_slots[slot] = D2Slot {
                         key: key2,
                         meta: 0,
@@ -582,9 +583,16 @@ impl StaticDict {
         self.lookup_d2_from_d1(d1_id, c2)
     }
 
+    /// Look up `ch` among the sorted children of internal depth-3+ `node_id`.
+    ///
+    /// # Safety
+    ///
+    /// `node_id` must be a valid internal node index returned by `D2Slot::d2_node`
+    /// or `D3Val::node_id` on this `StaticDict` (`(node_id as usize) + 1 < self.d3_offsets.len()`).
     #[inline(always)]
-    pub(crate) fn lookup_d3(&self, node_id: u32, ch: u16) -> Option<D3Val> {
+    pub(crate) unsafe fn lookup_d3(&self, node_id: u32, ch: u16) -> Option<D3Val> {
         let id = node_id as usize;
+        debug_assert!(id + 1 < self.d3_offsets.len());
         let start = unsafe { *self.d3_offsets.get_unchecked(id) } as usize;
         let end = unsafe { *self.d3_offsets.get_unchecked(id + 1) } as usize;
         let len = end - start;
@@ -628,13 +636,15 @@ impl StaticDict {
         if node == 0 || (c3 as u32) >= 0x1_0000 || !val2.filter_matches(c3 as u16) {
             return None;
         }
-        let mut val = self.lookup_d3(node, c3 as u16)?;
+        // SAFETY: `node` came from `val2.d2_node()` on `self` and is non-zero.
+        let mut val = unsafe { self.lookup_d3(node, c3 as u16) }?;
         for ch in chars {
             node = val.node_id();
             if node == 0 || (ch as u32) >= 0x1_0000 || !val.filter_matches(ch as u16) {
                 return None;
             }
-            val = self.lookup_d3(node, ch as u16)?;
+            // SAFETY: `node` came from `val.node_id()` on `self` and is non-zero.
+            val = unsafe { self.lookup_d3(node, ch as u16) }?;
         }
         val.is_word().then_some((val.log_prob, val.tag_id()))
     }
@@ -662,7 +672,8 @@ impl StaticDict {
         if node == 0 || !val2.filter_matches(chars[2]) {
             return false;
         }
-        let Some(mut val) = self.lookup_d3(node, chars[2]) else {
+        // SAFETY: `node` came from `val2.d2_node()` on `self` and is non-zero.
+        let Some(mut val) = (unsafe { self.lookup_d3(node, chars[2]) }) else {
             return false;
         };
         for &ch in &chars[3..] {
@@ -670,7 +681,8 @@ impl StaticDict {
             if node == 0 || !val.filter_matches(ch) {
                 return false;
             }
-            let Some(next_val) = self.lookup_d3(node, ch) else {
+            // SAFETY: `node` came from `val.node_id()` on `self` and is non-zero.
+            let Some(next_val) = (unsafe { self.lookup_d3(node, ch) }) else {
                 return false;
             };
             val = next_val;
@@ -688,7 +700,7 @@ impl StaticDict {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn walk_d3_plus_u16(
+    unsafe fn walk_d3_plus_u16(
         &self,
         chars: &[u16],
         idx: usize,
@@ -701,7 +713,7 @@ impl StaticDict {
     ) {
         let mut end = idx + 3;
         loop {
-            let Some(val) = self.lookup_d3(node, ch) else {
+            let Some(val) = (unsafe { self.lookup_d3(node, ch) }) else {
                 return;
             };
             if val.is_word() {
@@ -728,8 +740,9 @@ impl StaticDict {
     }
 
     #[inline(always)]
-    fn root_lookup_fast<const PURE_CJK: bool>(&self, ch: u16) -> RootSlot {
+    unsafe fn root_lookup_fast<const PURE_CJK: bool>(&self, ch: u16) -> RootSlot {
         if PURE_CJK {
+            debug_assert!((CJK_MIN..=CJK_MAX).contains(&ch));
             unsafe { *self.root_cjk.get_unchecked((ch - CJK_MIN) as usize) }
         } else {
             self.root_lookup(ch)
@@ -738,9 +751,13 @@ impl StaticDict {
 
     /// Compute the optimal DP route over `chars` into `steps[0..chars.len()]`,
     /// using `probs[0..=chars.len()]` as DP scratch, and return the initialized steps.
-    /// When `PURE_CJK` is true, every `c` in `chars` is guaranteed in `CJK_MIN..=CJK_MAX`.
+    ///
+    /// # Safety
+    ///
+    /// - `probs.len() > chars.len()` and `steps.len() >= chars.len()`.
+    /// - When `PURE_CJK` is `true`, every `c` in `chars` must be in `CJK_MIN..=CJK_MAX`.
     #[inline(always)]
-    pub(crate) fn calc_route_u16_slice<'r, const PURE_CJK: bool>(
+    pub(crate) unsafe fn calc_route_u16_slice<'r, const PURE_CJK: bool>(
         &self,
         chars: &[u16],
         probs: &mut [MaybeUninit<f64>],
@@ -756,7 +773,7 @@ impl StaticDict {
 
         for idx in (0..n).rev() {
             let c1 = unsafe { *chars.get_unchecked(idx) };
-            let r1 = self.root_lookup_fast::<PURE_CJK>(c1);
+            let r1 = unsafe { self.root_lookup_fast::<PURE_CJK>(c1) };
 
             // SAFETY: `idx + 1 <= n` was written in the previous iteration (or before the loop).
             let next_prob = unsafe { probs.get_unchecked(idx + 1).assume_init() };
@@ -785,7 +802,18 @@ impl StaticDict {
                     if d2_node != 0 && idx + 2 < n {
                         let c3 = unsafe { *chars.get_unchecked(idx + 2) };
                         if val2.filter_matches(c3) {
-                            self.walk_d3_plus_u16(chars, idx, n, d2_node, c3, probs, &mut best_prob, &mut best_step);
+                            unsafe {
+                                self.walk_d3_plus_u16(
+                                    chars,
+                                    idx,
+                                    n,
+                                    d2_node,
+                                    c3,
+                                    probs,
+                                    &mut best_prob,
+                                    &mut best_step,
+                                );
+                            }
                         }
                     }
                 }
@@ -809,16 +837,26 @@ impl StaticDict {
     pub(crate) fn calc_route_u16<'r>(&self, chars: &[u16], route: &'r mut RouteScratch) -> &'r [RouteStep] {
         let n = chars.len();
         route.ensure(n);
-        self.calc_route_u16_slice::<false>(chars, &mut route.probs[..=n], &mut route.steps[..n])
+        // SAFETY: `route.ensure(n)` guarantees `probs.len() > n` and `steps.len() >= n`, and `PURE_CJK = false`.
+        unsafe { self.calc_route_u16_slice::<false>(chars, &mut route.probs[..=n], &mut route.steps[..n]) }
     }
 
+    /// Invoke `emit(start, end)` for every dictionary word starting at every character position.
+    ///
+    /// # Safety
+    ///
+    /// When `PURE_CJK` is `true`, every `c` in `chars` must be in `CJK_MIN..=CJK_MAX`.
     #[inline(always)]
-    pub(crate) fn for_each_prefix_u16<const PURE_CJK: bool>(&self, chars: &[u16], mut emit: impl FnMut(usize, usize)) {
+    pub(crate) unsafe fn for_each_prefix_u16<const PURE_CJK: bool>(
+        &self,
+        chars: &[u16],
+        mut emit: impl FnMut(usize, usize),
+    ) {
         let n = chars.len();
 
         for pos in 0..n {
             let c1 = unsafe { *chars.get_unchecked(pos) };
-            let r1 = self.root_lookup_fast::<PURE_CJK>(c1);
+            let r1 = unsafe { self.root_lookup_fast::<PURE_CJK>(c1) };
 
             if r1.is_word() {
                 emit(pos, pos + 1);
@@ -843,7 +881,7 @@ impl StaticDict {
                 continue;
             }
             let mut end = pos + 3;
-            while let Some(val) = self.lookup_d3(node, ch) {
+            while let Some(val) = unsafe { self.lookup_d3(node, ch) } {
                 if val.is_word() {
                     emit(pos, end);
                 }

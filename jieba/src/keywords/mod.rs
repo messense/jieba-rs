@@ -1,12 +1,20 @@
 use crate::{FxHashSet, Jieba};
 
 use std::collections::BTreeSet;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::LazyLock;
 
 #[cfg(feature = "textrank")]
 pub mod textrank;
 #[cfg(feature = "tfidf")]
 pub mod tfidf;
+
+#[inline(always)]
+pub(crate) fn hash_str(s: &str) -> u64 {
+    let mut h = rustc_hash::FxBuildHasher.build_hasher();
+    h.write(s.as_bytes());
+    h.finish()
+}
 
 pub static DEFAULT_STOP_WORDS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
     BTreeSet::from_iter(

@@ -183,12 +183,13 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
         }
     }
 
-    // Binary layout (all little-endian, 4-byte aligned sections for zero-copy load):
+    // Binary layout (target-native endianness via `CARGO_CFG_TARGET_ENDIAN`,
+    // 4-byte aligned sections for zero-copy load on both little- and big-endian):
     // Header (16 bytes):
     //   [0..4]   u32 n_rows (including sentinel row 0)
     //   [4..8]   u32 n_pairs (len of states_flat & emits_flat)
     //   [8..12]  u32 tags_byte_len
-    //   [12..16] u32 reserved (0)
+    //   [12..16] u32 format/endianness magic (`0x504F_5331` = "POS1")
     // Sections (each 4-byte aligned):
     //   1. start_prob: [f32; 256] (1 KiB)
     //   2. trans_prob: [[f32; 128]; 256] (128 KiB)
@@ -197,6 +198,18 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
     //   5. char_index: [u16; 65536] (128 KiB)
     //   6. states_flat: [u8; n_pairs] (padded to 4)
     //   7. tags_bytes:  [len: u8, bytes...] × 64 (padded to 4)
+
+    const POSSEG_MAGIC: u32 = 0x504F_5331;
+    let big_endian = env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("big");
+    let push_u32 = |b: &mut Vec<u8>, v: u32| {
+        b.extend_from_slice(&if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+    };
+    let push_u16 = |b: &mut Vec<u8>, v: u16| {
+        b.extend_from_slice(&if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+    };
+    let push_f32 = |b: &mut Vec<u8>, v: f32| {
+        b.extend_from_slice(&if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+    };
 
     let mut tags_buf = Vec::new();
     for tag in &tags {
@@ -211,35 +224,35 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
         }
     };
 
-    buf.extend_from_slice(&(rows_meta.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(states_flat.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(tags_buf.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    push_u32(&mut buf, rows_meta.len() as u32);
+    push_u32(&mut buf, states_flat.len() as u32);
+    push_u32(&mut buf, tags_buf.len() as u32);
+    push_u32(&mut buf, POSSEG_MAGIC);
 
     // 1. start_prob
     for &p in &start_prob {
-        buf.extend_from_slice(&p.to_le_bytes());
+        push_f32(&mut buf, p);
     }
     // 2. trans_prob (half-matrix: 256 × 128 × f32)
     for row in &trans_prob {
         for &p in row {
-            buf.extend_from_slice(&p.to_le_bytes());
+            push_f32(&mut buf, p);
         }
     }
     // 3. emits_flat
     for &em in &emits_flat {
-        buf.extend_from_slice(&em.to_le_bytes());
+        push_f32(&mut buf, em);
     }
     // 4. rows_meta (12 bytes each: start: u32, bounds[1..5]: [u16; 4])
     for &(start, bounds) in &rows_meta {
-        buf.extend_from_slice(&start.to_le_bytes());
+        push_u32(&mut buf, start);
         for &b in &bounds[1..=NUM_POS] {
-            buf.extend_from_slice(&b.to_le_bytes());
+            push_u16(&mut buf, b);
         }
     }
     // 5. char_index (65536 × u16)
     for &row_idx in &char_index {
-        buf.extend_from_slice(&row_idx.to_le_bytes());
+        push_u16(&mut buf, row_idx);
     }
     // 6. states_flat
     buf.extend_from_slice(&states_flat);

@@ -1,10 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::hash::{BuildHasher, Hasher};
 
 use ordered_float::OrderedFloat;
 
-use super::{Keyword, KeywordExtract, KeywordExtractConfig, KeywordExtractConfigBuilder};
+use super::{Keyword, KeywordExtract, KeywordExtractConfig, KeywordExtractConfigBuilder, hash_str};
 use crate::FxHashMap as HashMap;
 use crate::Jieba;
 
@@ -12,13 +11,6 @@ type Weight = f64;
 
 /// Initial capacity of the per-call tables keyed by distinct word.
 const MAX_INITIAL_WORDS: usize = 1 << 10;
-
-#[inline(always)]
-fn hash_str(s: &str) -> u64 {
-    let mut h = rustc_hash::FxBuildHasher.build_hasher();
-    h.write(s.as_bytes());
-    h.finish()
-}
 
 /// The co-occurrence graph, in compressed sparse row form.
 struct StateDiagram {
@@ -420,6 +412,11 @@ impl KeywordExtract for TextRank {
         let default_w = 1.0 / (n as f64);
         ranking[..n].fill(default_w);
 
+        // Even if all `SMALL_MAX_TOKENS` tokens are identical with `span == usize::MAX`,
+        // each pair increments `adj[u * n + u]` twice: at most `N * (N - 1)` <= `u16::MAX`.
+        const {
+            assert!(SMALL_MAX_TOKENS * (SMALL_MAX_TOKENS - 1) <= u16::MAX as usize);
+        }
         let mut adj_uninit = [MaybeUninit::<u16>::uninit(); SMALL_MAX_WORDS * SMALL_MAX_WORDS];
         adj_uninit[..n * n].fill(MaybeUninit::new(0));
         // SAFETY: `adj_uninit[..n * n]` was initialized to 0 above.
@@ -434,7 +431,7 @@ impl KeywordExtract for TextRank {
                 continue;
             }
             let u = u as usize;
-            let end = (i + span).min(small_cands_len);
+            let end = i.saturating_add(span).min(small_cands_len);
             for j in (i + 1)..end {
                 let v = unsafe { *small_cands.get_unchecked(j) };
                 if v >= REJECTED_ID {
@@ -454,6 +451,9 @@ impl KeywordExtract for TextRank {
 
         const D: f64 = 0.85;
         const ONE_MINUS_D: f64 = 1.0 - D;
+        // Pre-fold `D` into per-node scale so the Gauss-Seidel inner loop saves a
+        // serial FMA on `ranking[i]`'s critical path (mathematically equivalent to
+        // `ONE_MINUS_D + D * sum((w / outflow[j]) * ranking[j])` up to ~1e-15 f64 rounding).
         let mut scale = [0.0f64; SMALL_MAX_WORDS];
         for j in 0..n {
             if outflow[j] > 0 {
@@ -554,7 +554,7 @@ impl TextRank {
         for (i, &u) in candidate_ids.iter().enumerate() {
             let Some(u) = u else { continue };
 
-            for &v in candidate_ids.iter().take(i + self.span).skip(i + 1) {
+            for &v in candidate_ids.iter().take(i.saturating_add(self.span)).skip(i + 1) {
                 let Some(v) = v else { continue };
                 let entry = cooccurence.entry((u, v)).or_insert(0);
                 *entry += 1;
@@ -662,5 +662,64 @@ mod tests {
         let repeated = "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。".repeat(45);
         let rep_kw = extractor.extract_keywords(&jieba, &repeated, 5, vec![]);
         assert!(!rep_kw.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_extract_keywords_span_max_no_overflow() {
+        let jieba = Jieba::new();
+        let extractor = TextRank::new(usize::MAX, KeywordExtractConfig::default());
+        // Small stack path with `span == usize::MAX`.
+        let small = extractor.extract_keywords(
+            &jieba,
+            "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。",
+            5,
+            vec![],
+        );
+        assert!(!small.is_empty());
+
+        // Spilled `finish_large` path with `span == usize::MAX`.
+        let repeated = "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。".repeat(45);
+        let large = extractor.extract_keywords(&jieba, &repeated, 5, vec![]);
+        assert!(!large.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_small_path_matches_finish_large_weights() {
+        let jieba = Jieba::new();
+        let extractor = TextRank::default();
+        let sentence = "此外，公司拟对全资子公司吉林欧亚置业有限公司增资4.3亿元，增资后，吉林欧亚置业注册资本由7000万元增加到5亿元。吉林欧亚置业主要经营范围为房地产开发及百货零售等业务。目前在建吉林欧亚城市商业综合体项目。";
+        let small = extractor.extract_keywords(&jieba, sentence, 20, vec![]);
+
+        let mut word2id: HashMap<&str, usize> = HashMap::default();
+        let mut unique_words: Vec<(&str, i32)> = Vec::new();
+        let mut candidate_ids: Vec<Option<usize>> = Vec::new();
+        jieba.cut_each(sentence, extractor.config.use_hmm(), |t, hint, _| {
+            let id = if extractor.config.is_keyword_with_len(t.word, t.end - t.start) {
+                let next_id = unique_words.len();
+                Some(*word2id.entry(t.word).or_insert_with(|| {
+                    unique_words.push((t.word, hint));
+                    next_id
+                }))
+            } else {
+                None
+            };
+            candidate_ids.push(id);
+        });
+        let large = extractor.finish_large(&jieba, 20, &unique_words, &candidate_ids);
+
+        assert_eq!(small.len(), large.len());
+        for (s, l) in small.iter().zip(&large) {
+            assert_eq!(s.keyword, l.keyword);
+            assert_eq!(s.tag, l.tag);
+            assert!(
+                (s.weight - l.weight).abs() <= 1e-4,
+                "weight mismatch for {}: small={}, large={}",
+                s.keyword,
+                s.weight,
+                l.weight
+            );
+        }
     }
 }

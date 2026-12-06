@@ -8,9 +8,11 @@
 //!    - `pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], pos: usize, dst: *mut u16) -> (usize, usize)` —
 //!      decodes runs of 3-byte main-block CJK (`U+4E00..=U+9FFF`) from
 //!      `bytes[pos..]` into `dst`, returning `(bytes_consumed, chars_written)`.
-//!    - `pub(crate) fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State` —
+//!    - `pub(crate) unsafe fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State` —
 //!      4-state HMM Viterbi forward pass writing 4-bit predecessor masks into
 //!      `prev_bits[1..chars.len()]` and returning the best final state.
+//!      Caller guarantees `!chars.is_empty()`, `prev_bits.len() >= chars.len()`,
+//!      and every `ch` in `chars` is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 //! 2. Wire the new module in the `#[cfg]` dispatch block below.
 //!
 //! Callers ([`crate::splitter`], [`crate::hmm`]) stay completely architecture-agnostic.
@@ -91,8 +93,10 @@ mod tests {
             let chars: Vec<u16> = text.chars().map(|c| c as u16).collect();
             let mut simd_bits = vec![MaybeUninit::new(0u8); chars.len()];
             let mut scalar_bits = vec![MaybeUninit::new(0u8); chars.len()];
-            let simd_end: State = viterbi_forward_u16(&chars, &mut simd_bits);
-            let scalar_end: State = scalar::viterbi_forward_u16(&chars, &mut scalar_bits);
+            // SAFETY: all test strings are non-empty Han runs in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`
+            // and `*_bits.len() == chars.len()`.
+            let simd_end: State = unsafe { viterbi_forward_u16(&chars, &mut simd_bits) };
+            let scalar_end: State = unsafe { scalar::viterbi_forward_u16(&chars, &mut scalar_bits) };
             assert_eq!(simd_end, scalar_end, "terminal state mismatch for {text}");
             let simd_init: Vec<u8> = simd_bits.iter().map(|b| unsafe { b.assume_init() }).collect();
             let scalar_init: Vec<u8> = scalar_bits.iter().map(|b| unsafe { b.assume_init() }).collect();

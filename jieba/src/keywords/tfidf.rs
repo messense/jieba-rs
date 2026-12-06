@@ -1,13 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead};
 use std::sync::{Arc, OnceLock};
 
 use include_flate::flate;
 use ordered_float::OrderedFloat;
 
-use super::{Keyword, KeywordExtract, KeywordExtractConfig, KeywordExtractConfigBuilder};
+use super::{Keyword, KeywordExtract, KeywordExtractConfig, KeywordExtractConfigBuilder, hash_str};
 use crate::FxHashMap as HashMap;
 use crate::Jieba;
 
@@ -40,13 +39,6 @@ impl PartialOrd for HeapNode<'_> {
     }
 }
 
-#[inline(always)]
-fn hash_str(s: &str) -> u64 {
-    let mut h = rustc_hash::FxBuildHasher.build_hasher();
-    h.write(s.as_bytes());
-    h.finish()
-}
-
 /// Compact static IDF table: inlines keys `<= 12` bytes directly inside each
 /// 24-byte slot so >99% of lookups touch a single cache line and never read
 /// the 4.5 MiB `DEFAULT_IDF` text buffer.
@@ -55,8 +47,8 @@ const INLINE_KEY_MAX: usize = 12;
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct IdfSlot {
-    /// For `len <= 12`: inline UTF-8 key packed little-endian into `(k0, k1)` (zero-padded).
-    /// For `len > 12`: `k0` low 32 bits = byte offset in `DEFAULT_IDF`,
+    /// For `len <= 12`: inline UTF-8 key packed native-endian into `(k0, k1)` (zero-padded).
+    /// For `len > 12`: `k0` low 32 bits = byte offset in `StaticIdf::dict`,
     /// `k0` high 32 bits = upper 32 bits of hash.
     k0: u64,
     k1: u32,
@@ -75,9 +67,15 @@ impl IdfSlot {
         idf: 0.0,
     };
 
+    /// Packs a short key into `(k0, k1)` in native byte order (zero-padded).
+    ///
+    /// # Safety
+    ///
+    /// `wbytes.len()` must be `<= INLINE_KEY_MAX` (12).
     #[inline(always)]
-    fn pack_inline(wbytes: &[u8]) -> (u64, u32) {
+    unsafe fn pack_inline(wbytes: &[u8]) -> (u64, u32) {
         let len = wbytes.len();
+        debug_assert!(len <= INLINE_KEY_MAX);
         let p = wbytes.as_ptr();
         unsafe {
             match len {
@@ -139,6 +137,7 @@ impl IdfSlot {
 }
 
 struct StaticIdf {
+    dict: &'static [u8],
     slots: Vec<IdfSlot>,
     mask: usize,
     median_idf: f64,
@@ -173,7 +172,8 @@ impl StaticIdf {
                 let h = hash_str(word);
                 let mut i = (h as usize) & mask;
                 if len <= INLINE_KEY_MAX {
-                    let (k0, k1) = IdfSlot::pack_inline(wbytes);
+                    // SAFETY: `len <= INLINE_KEY_MAX` checked immediately above.
+                    let (k0, k1) = unsafe { IdfSlot::pack_inline(wbytes) };
                     loop {
                         let s = slots[i];
                         if s.len == 0 {
@@ -218,6 +218,7 @@ impl StaticIdf {
         let mid = idfs.len().saturating_sub(1) / 2;
         let (_, median, _) = idfs.select_nth_unstable(mid);
         StaticIdf {
+            dict: dict.as_bytes(),
             slots,
             mask,
             median_idf: median.into_inner(),
@@ -227,7 +228,7 @@ impl StaticIdf {
     #[cold]
     #[inline(never)]
     fn get_long(&self, wbytes: &[u8], h: u64) -> Option<f64> {
-        let dict_bytes = DEFAULT_IDF.as_bytes();
+        let dict_bytes = self.dict;
         let wlen = wbytes.len();
         if wlen >= 256 {
             return None;
@@ -259,7 +260,8 @@ impl StaticIdf {
         if wlen > INLINE_KEY_MAX {
             return self.get_long(wbytes, h);
         }
-        let (k0, k1) = IdfSlot::pack_inline(wbytes);
+        // SAFETY: `wlen <= INLINE_KEY_MAX` checked immediately above.
+        let (k0, k1) = unsafe { IdfSlot::pack_inline(wbytes) };
         let mut i = (h as usize) & self.mask;
         loop {
             let s = unsafe { *self.slots.get_unchecked(i) };

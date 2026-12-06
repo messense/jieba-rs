@@ -129,7 +129,13 @@ const MIN_FLOAT_F64: f64 = -3.14e100;
 
 pub(crate) trait HmmParams {
     const IS_BUILTIN: bool = false;
-    fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State;
+    /// Forward pass of Viterbi writing 4-bit packed predecessor masks into `prev_bits[1..chars.len()]`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and
+    /// for `IS_BUILTIN == true` every `ch` in `chars` is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
+    unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State;
 }
 
 /// The compile-time embedded HMM parameters.
@@ -152,8 +158,9 @@ impl HmmParams for BuiltinHmm {
     const IS_BUILTIN: bool = true;
 
     #[inline(always)]
-    fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
-        crate::simd::viterbi_forward_u16(chars, prev_bits)
+    unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+        // SAFETY: caller guarantees `chars` / `prev_bits` invariants per `HmmParams::viterbi_forward_u16`.
+        unsafe { crate::simd::viterbi_forward_u16(chars, prev_bits) }
     }
 }
 
@@ -169,13 +176,6 @@ impl HmmContext {
         crate::release_if_huge(&mut self.prev_bits, crate::SCRATCH_BUDGET);
         crate::release_if_huge(&mut self.best_path, crate::SCRATCH_BUDGET);
     }
-}
-
-/// Forward pass of Viterbi writing 4-bit packed predecessor masks into `prev_bits[1..len]`,
-/// returning the best final state (`End` or `Single`).
-#[inline(always)]
-fn viterbi_forward_u16<P: HmmParams>(chars: &[u16], params: &P, prev_bits: &mut [MaybeUninit<u8>]) -> State {
-    params.viterbi_forward_u16(chars, prev_bits)
 }
 
 #[inline(always)]
@@ -244,7 +244,9 @@ fn viterbi_decode_stack_u16<'a, P: HmmParams>(
     let c_len = chars.len();
     debug_assert!(c_len <= STACK_MAX && best_path.len() == c_len);
     let mut prev_bits = [MaybeUninit::<u8>::uninit(); STACK_MAX];
-    let mut curr = viterbi_forward_u16(chars, params, &mut prev_bits[..c_len]);
+    // SAFETY: `cut_han_run_u16` passes a non-empty Han run (`HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`)
+    // and `prev_bits[..c_len].len() == c_len`.
+    let mut curr = unsafe { params.viterbi_forward_u16(chars, &mut prev_bits[..c_len]) };
     unsafe { best_path.get_unchecked_mut(c_len - 1).write(curr) };
     for t in (1..c_len).rev() {
         // SAFETY: `viterbi_forward_u16` writes every element in `prev_bits[1..c_len]`.
@@ -267,7 +269,9 @@ fn viterbi_decode_heap_u16<P: HmmParams>(chars: &[u16], params: &P, hmm_context:
     if hmm_context.best_path.len() < c_len {
         hmm_context.best_path.resize(c_len, State::Begin);
     }
-    let mut curr = viterbi_forward_u16(chars, params, &mut hmm_context.prev_bits[..c_len]);
+    // SAFETY: `cut_han_run_u16` passes a non-empty Han run (`HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`)
+    // and `prev_bits[..c_len].len() == c_len`.
+    let mut curr = unsafe { params.viterbi_forward_u16(chars, &mut hmm_context.prev_bits[..c_len]) };
     hmm_context.best_path[c_len - 1] = curr;
     for t in (1..c_len).rev() {
         // SAFETY: `viterbi_forward_u16` writes every element in `prev_bits[1..c_len]`.
@@ -519,7 +523,7 @@ pub struct HmmModel {
 }
 
 impl HmmParams for HmmModel {
-    fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+    unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
         let init = self.initial_probs;
         let trans = self.trans_probs;
         let trans0 = [trans[1][0], trans[0][1], trans[0][2], trans[1][3]];
@@ -657,7 +661,7 @@ mod tests {
 
     use expect_test::expect;
 
-    use super::{BuiltinHmm, HmmContext, State, cut_with_allocated_memory, prev_state_from_mask, viterbi_forward_u16};
+    use super::{BuiltinHmm, HmmContext, HmmParams, State, cut_with_allocated_memory, prev_state_from_mask};
 
     fn decode(sentence: &str) -> Vec<(u32, char)> {
         sentence.char_indices().map(|(i, c)| (i as u32, c)).collect()
@@ -683,7 +687,8 @@ mod tests {
         let c_len = chars.len();
         let mut prev_bits = vec![MaybeUninit::new(0u8); c_len];
         let mut best_path = vec![State::Begin; c_len];
-        let mut curr = viterbi_forward_u16(&chars, &BuiltinHmm, &mut prev_bits);
+        // SAFETY: `chars` is non-empty, all chars are CJK (`U+4E00..=U+9FD5`), and `prev_bits.len() == c_len`.
+        let mut curr = unsafe { BuiltinHmm.viterbi_forward_u16(&chars, &mut prev_bits) };
         best_path[c_len - 1] = curr;
         for t in (1..c_len).rev() {
             curr = prev_state_from_mask(unsafe { prev_bits[t].assume_init() }, curr);

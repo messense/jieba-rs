@@ -284,7 +284,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
                     buf.chars_u16.reserve(cap.max(256));
                     continue;
                 }
-                let max_bytes = (pos + avail_chars * 3).min(len);
+                let max_bytes = pos.saturating_add(avail_chars.saturating_mul(3)).min(len);
                 let dst = unsafe { buf.chars_u16.as_mut_ptr().add(written) };
                 let (b_adv, c_adv) = unsafe { simd::decode_cjk_main(&bytes[..max_bytes], pos, dst) };
                 pos += b_adv;
@@ -304,7 +304,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
                 buf.chars_u16.reserve(cap.max(64));
                 continue;
             }
-            let max_end = (pos + avail * 3).min(len);
+            let max_end = pos.saturating_add(avail.saturating_mul(3)).min(len);
             let dst = unsafe { buf.chars_u16.as_mut_ptr().add(written) };
             let (new_pos, c_adv, stopped) = unsafe { decode_cjk_main_scalar(bytes, pos, max_end, dst) };
             pos = new_pos;
@@ -412,12 +412,18 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
         BlockKind::Bmp { has_ascii }
     }
 
-    /// Stack-backed variant for short inputs (`text.len() <= 256`): decodes a
-    /// matched BMP block straight into caller-provided stack slices with zero
-    /// heap/Vec/TLS overhead. Returns `Err(())` if a non-BMP character is seen,
-    /// in which case the caller falls back to the general `BlockBuf` path.
+    /// Stack-backed variant for short inputs: decodes a matched BMP block
+    /// straight into caller-provided stack slices with zero heap/Vec/TLS
+    /// overhead. Returns `Err(())` if a non-BMP character is seen, in which
+    /// case the caller falls back to the general `BlockBuf` path.
+    ///
+    /// # Safety
+    ///
+    /// Both `chars_u16` and `offsets` must have length at least
+    /// `self.text.len() - self.pos` (the worst-case character count of the
+    /// remaining UTF-8 bytes).
     #[inline(always)]
-    pub(crate) fn next_block_stack(
+    pub(crate) unsafe fn next_block_stack(
         &mut self,
         chars_u16: &mut [std::mem::MaybeUninit<u16>],
         offsets: &mut [std::mem::MaybeUninit<u32>],
@@ -428,6 +434,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             return Ok(None);
         }
         let start = self.pos;
+        debug_assert!(chars_u16.len() >= len - start && offsets.len() >= len - start);
 
         let (first_matched, first_len) = unsafe { is_matched_at::<INCLUDE_ASCII>(bytes, start) };
         if !first_matched {

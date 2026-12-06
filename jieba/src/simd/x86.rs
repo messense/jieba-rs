@@ -171,8 +171,14 @@ pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], pos: usize, dst: *mut u16) ->
 }
 
 /// SSE2 4-wide `__m128` Viterbi forward pass.
+///
+/// # Safety
+///
+/// Requires SSE2, `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and
+/// every `ch` in `chars` in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 #[target_feature(enable = "sse2")]
 unsafe fn viterbi_forward_sse2(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+    debug_assert!(!chars.is_empty() && prev_bits.len() >= chars.len());
     let init = INITIAL_PROBS;
     let trans = TRANS_PROBS;
     let trans0: [f32; 4] = [trans[1][0], trans[0][1], trans[0][2], trans[1][3]];
@@ -211,11 +217,16 @@ unsafe fn viterbi_forward_sse2(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>])
     }
 }
 
+/// # Safety
+///
+/// Caller must ensure `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and
+/// every `ch` in `chars` is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 #[inline(always)]
-pub(crate) fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+pub(crate) unsafe fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
     #[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
     {
-        // SAFETY: SSE2 is guaranteed on x86_64 or when compiled with `+sse2`.
+        // SAFETY: SSE2 is guaranteed on x86_64 or when compiled with `+sse2`,
+        // and the caller upholds the `chars`/`prev_bits` preconditions.
         unsafe { viterbi_forward_sse2(chars, prev_bits) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_feature = "sse2")))]
@@ -223,7 +234,7 @@ pub(crate) fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8
         if std::arch::is_x86_feature_detected!("sse2") {
             unsafe { viterbi_forward_sse2(chars, prev_bits) }
         } else {
-            super::scalar::viterbi_forward_u16(chars, prev_bits)
+            unsafe { super::scalar::viterbi_forward_u16(chars, prev_bits) }
         }
     }
 }

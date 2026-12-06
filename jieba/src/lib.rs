@@ -127,7 +127,7 @@ use std::sync::Arc;
 use splitter::{BlockBuf, BlockKind, FastBlock, FastSplitter};
 #[cfg(feature = "default-dict")]
 use static_dict::{
-    D2Val, NO_TAG, RouteScratch as StaticRouteScratch, RouteStep as StaticRouteStep, StaticDict, default_static_dict,
+    D2Slot, NO_TAG, RouteScratch as StaticRouteScratch, RouteStep as StaticRouteStep, StaticDict, default_static_dict,
 };
 use trie::CharTrie;
 
@@ -1007,7 +1007,8 @@ impl Jieba {
     ) {
         let n = chars.len();
         route.ensure(n);
-        let steps = sd.calc_route_u16_slice::<true>(chars, &mut route.probs[..=n], &mut route.steps[..n]);
+        // SAFETY: `route.ensure(n)` sizes `probs`/`steps`, and `Pure3Byte` chars are all in `CJK_MIN..=CJK_MAX`.
+        let steps = unsafe { sd.calc_route_u16_slice::<true>(chars, &mut route.probs[..=n], &mut route.steps[..n]) };
         self.emit_route_static_pure3::<HMM>(sd, block, chars, steps, words, hmm_context);
     }
 
@@ -1057,7 +1058,8 @@ impl Jieba {
         steps: &mut [std::mem::MaybeUninit<StaticRouteStep>],
         hmm_context: &mut hmm::HmmContext,
     ) {
-        let steps = sd.calc_route_u16_slice::<false>(chars, probs, steps);
+        // SAFETY: caller provides `probs.len() > chars.len()` and `steps.len() >= chars.len()`, with `PURE_CJK = false`.
+        let steps = unsafe { sd.calc_route_u16_slice::<false>(chars, probs, steps) };
         let n = chars.len();
         let byte_at = |idx: usize| offsets.get(idx).map_or(block.len(), |&o| o as usize);
         let mut x = 0;
@@ -1344,7 +1346,8 @@ impl Jieba {
                     let mut splitter = FastSplitter::<true>::new(sentence);
 
                     loop {
-                        match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
+                        // SAFETY: `sentence.len() <= STACK_LIMIT == chars_uninit.len() == offsets_uninit.len()`.
+                        match unsafe { splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) } {
                             Ok(None) => return,
                             Err(()) => {
                                 let rest = &sentence[splitter.pos_bytes()..];
@@ -1352,14 +1355,18 @@ impl Jieba {
                                 return;
                             }
                             Ok(Some((FastBlock::Matched(block, BlockKind::Pure3Byte), n))) => {
-                                // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
+                                // SAFETY: `next_block_stack` initialized `chars_uninit[..n]` with main-block CJK chars.
                                 let chars =
                                     unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
-                                let steps = sd.calc_route_u16_slice::<true>(
-                                    chars,
-                                    &mut probs_uninit[..=n],
-                                    &mut steps_uninit[..n],
-                                );
+                                // SAFETY: `probs_uninit[..=n]` has len `n + 1`, `steps_uninit[..n]` has len `n`,
+                                // and `Pure3Byte` chars are all in `CJK_MIN..=CJK_MAX`.
+                                let steps = unsafe {
+                                    sd.calc_route_u16_slice::<true>(
+                                        chars,
+                                        &mut probs_uninit[..=n],
+                                        &mut steps_uninit[..n],
+                                    )
+                                };
                                 let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                     emit(
                                         Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1464,7 +1471,8 @@ impl Jieba {
         let mut hmm_context = hmm::HmmContext::default();
         let mut splitter = FastSplitter::<true>::new(sentence);
         loop {
-            match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
+            // SAFETY: caller guarantees `sentence.len() <= STACK_LIMIT == chars_uninit.len() == offsets_uninit.len()`.
+            match unsafe { splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) } {
                 Ok(None) => return,
                 Err(()) => {
                     let rest = &sentence[splitter.pos_bytes()..];
@@ -1770,19 +1778,22 @@ impl Jieba {
         block_unicode_start: usize,
         tokens: &mut Vec<Token<'a>>,
     ) {
-        sd.for_each_prefix_u16::<true>(chars, |idx, end| {
-            let bs_rel = idx * 3;
-            let be_rel = end * 3;
-            let word = unsafe { block.get_unchecked(bs_rel..be_rel) };
-            let bs = byte_offset_in_sentence + bs_rel;
-            tokens.push(Token {
-                word,
-                start: block_unicode_start + idx,
-                end: block_unicode_start + end,
-                byte_start: bs,
-                byte_end: bs + word.len(),
+        // SAFETY: `Pure3Byte` chars are all in `CJK_MIN..=CJK_MAX`.
+        unsafe {
+            sd.for_each_prefix_u16::<true>(chars, |idx, end| {
+                let bs_rel = idx * 3;
+                let be_rel = end * 3;
+                let word = block.get_unchecked(bs_rel..be_rel);
+                let bs = byte_offset_in_sentence + bs_rel;
+                tokens.push(Token {
+                    word,
+                    start: block_unicode_start + idx,
+                    end: block_unicode_start + end,
+                    byte_start: bs,
+                    byte_end: bs + word.len(),
+                });
             });
-        });
+        }
     }
 
     #[cfg(feature = "default-dict")]
@@ -1797,19 +1808,22 @@ impl Jieba {
         block_unicode_start: usize,
         tokens: &mut Vec<Token<'a>>,
     ) {
-        sd.for_each_prefix_u16::<false>(chars, |idx, end| {
-            let bs_rel = offsets[idx] as usize;
-            let be_rel = offsets.get(end).map_or(block.len(), |&o| o as usize);
-            let word = &block[bs_rel..be_rel];
-            let bs = byte_offset_in_sentence + bs_rel;
-            tokens.push(Token {
-                word,
-                start: block_unicode_start + idx,
-                end: block_unicode_start + end,
-                byte_start: bs,
-                byte_end: bs + word.len(),
+        // SAFETY: `PURE_CJK = false` has no range precondition on `chars`.
+        unsafe {
+            sd.for_each_prefix_u16::<false>(chars, |idx, end| {
+                let bs_rel = offsets[idx] as usize;
+                let be_rel = offsets.get(end).map_or(block.len(), |&o| o as usize);
+                let word = &block[bs_rel..be_rel];
+                let bs = byte_offset_in_sentence + bs_rel;
+                tokens.push(Token {
+                    word,
+                    start: block_unicode_start + idx,
+                    end: block_unicode_start + end,
+                    byte_start: bs,
+                    byte_end: bs + word.len(),
+                });
             });
-        });
+        }
     }
 
     /// Cut the input text, return all possible words
@@ -1829,7 +1843,8 @@ impl Jieba {
             let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); 256];
             let mut splitter = FastSplitter::<false>::new(sentence);
             loop {
-                match splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) {
+                // SAFETY: `sentence.len() <= 256 == chars_uninit.len() == offsets_uninit.len()`.
+                match unsafe { splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) } {
                     Ok(None) => return tokens,
                     Err(()) => {
                         let rest = &sentence[splitter.pos_bytes()..];
@@ -1983,19 +1998,22 @@ impl Jieba {
                                         .iter()
                                         .map(|&(_, c)| if (c as u32) < 0x1_0000 { c as u16 } else { 0xFFFF })
                                         .collect();
-                                    sd.for_each_prefix_u16::<false>(&mapped, |idx, end| {
-                                        let bs_rel = chars[idx].0 as usize;
-                                        let be_rel = Self::byte_at_full(block, chars, end);
-                                        let word = &block[bs_rel..be_rel];
-                                        let bs = byte_offset_in_sentence + bs_rel;
-                                        tokens.push(Token {
-                                            word,
-                                            start: block_unicode_start + idx,
-                                            end: block_unicode_start + end,
-                                            byte_start: bs,
-                                            byte_end: bs + word.len(),
+                                    // SAFETY: `PURE_CJK = false` has no range precondition on `mapped`.
+                                    unsafe {
+                                        sd.for_each_prefix_u16::<false>(&mapped, |idx, end| {
+                                            let bs_rel = chars[idx].0 as usize;
+                                            let be_rel = Self::byte_at_full(block, chars, end);
+                                            let word = &block[bs_rel..be_rel];
+                                            let bs = byte_offset_in_sentence + bs_rel;
+                                            tokens.push(Token {
+                                                word,
+                                                start: block_unicode_start + idx,
+                                                end: block_unicode_start + end,
+                                                byte_start: bs,
+                                                byte_end: bs + word.len(),
+                                            });
                                         });
-                                    });
+                                    }
                                 }
                             },
                             Dict::Dynamic(dd) => {
@@ -2038,7 +2056,7 @@ impl Jieba {
         let word = token.word;
         let char_count = sub.len();
         // Cache Depth-2 lookup results so 3-grams never re-probe Depth 1/2.
-        let mut d2_cache: [Option<D2Val>; 16] = [None; 16];
+        let mut d2_cache: [Option<D2Slot>; 16] = [None; 16];
         for i in 0..char_count - 1 {
             let val2 = sd.lookup_d2(sub[i], sub[i + 1]);
             if i < 16 {
@@ -2071,7 +2089,8 @@ impl Jieba {
                     let c3 = sub[i + 2];
                     if node != 0
                         && v.filter_matches(c3)
-                        && let Some(v3) = sd.lookup_d3(node, c3)
+                        // SAFETY: `node` came from `v.d2_node()` on `sd` and is non-zero.
+                        && let Some(v3) = unsafe { sd.lookup_d3(node, c3) }
                         && v3.is_word()
                     {
                         let r0 = rel(i);

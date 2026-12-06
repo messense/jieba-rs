@@ -60,8 +60,14 @@ pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], mut pos: usize, dst: *mut u16
 }
 
 /// WASM SIMD128 4-wide `f32x4` Viterbi forward pass.
+///
+/// # Safety
+///
+/// Caller must ensure `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and
+/// every `ch` in `chars` is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 #[inline(always)]
-pub(crate) fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+pub(crate) unsafe fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
+    debug_assert!(!chars.is_empty() && prev_bits.len() >= chars.len());
     let init = INITIAL_PROBS;
     let trans = TRANS_PROBS;
     let trans0: [f32; 4] = [trans[1][0], trans[0][1], trans[0][2], trans[1][3]];
