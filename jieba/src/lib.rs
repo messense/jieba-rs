@@ -126,7 +126,9 @@ use std::sync::Arc;
 
 use splitter::{BlockBuf, BlockKind, FastBlock, FastSplitter};
 #[cfg(feature = "default-dict")]
-use static_dict::{D2Val, NO_TAG, RouteEntry as StaticRouteEntry, StaticDict, default_static_dict};
+use static_dict::{
+    D2Val, NO_TAG, RouteScratch as StaticRouteScratch, RouteStep as StaticRouteStep, StaticDict, default_static_dict,
+};
 use trie::CharTrie;
 
 /// Word/tag hint meaning "not looked up in the dictionary".
@@ -180,7 +182,7 @@ fn output_capacity(sentence: &str) -> usize {
 #[derive(Default)]
 struct Scratch {
     #[cfg(feature = "default-dict")]
-    route_static: Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+    route_static: StaticRouteScratch,
     route_dyn: Vec<DynRouteEntry>,
     buf: BlockBuf,
     hmm: hmm::HmmContext,
@@ -201,7 +203,7 @@ pub(crate) fn release_if_huge<T>(buf: &mut Vec<T>, max_bytes: usize) {
 impl Scratch {
     fn release_if_huge(&mut self) {
         #[cfg(feature = "default-dict")]
-        release_if_huge(&mut self.route_static, SCRATCH_BUDGET);
+        self.route_static.release_if_huge(SCRATCH_BUDGET);
         release_if_huge(&mut self.route_dyn, SCRATCH_BUDGET);
         self.buf.release_if_huge();
         self.hmm.release_if_huge();
@@ -940,37 +942,29 @@ impl Jieba {
         if tag == NO_TAG { NO_MATCH } else { tag as i32 }
     }
 
-    #[cfg(feature = "default-dict")]
-    #[inline(always)]
-    fn ensure_static_route(route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>, n: usize) {
-        if n + 1 > route.len() {
-            route.resize(n + 1, std::mem::MaybeUninit::uninit());
-        }
-    }
-
-    /// Segment a pure 3-byte CJK block using `StaticDict` into a pre-sized `route` slice.
+    /// Emit tokens from a precomputed `StaticDict` route over a pure 3-byte CJK block.
     #[cfg(feature = "default-dict")]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn cut_route_static_pure3_slice<'a, const HMM: bool>(
+    fn emit_route_static_pure3<'a, const HMM: bool>(
         &self,
         sd: &StaticDict,
         block: &'a str,
         chars: &[u16],
+        steps: &[StaticRouteStep],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut [std::mem::MaybeUninit<StaticRouteEntry>],
         hmm_context: &mut hmm::HmmContext,
     ) {
-        let route = sd.calc_route_u16_slice::<true>(chars, route);
         let n = chars.len();
         let mut x = 0;
 
         if !HMM {
             while x < n {
-                let entry = unsafe { *route.get_unchecked(x) };
-                let y = entry.end();
+                let step = unsafe { *steps.get_unchecked(x) };
+                let len = step.len();
+                let y = x + len;
                 let word = unsafe { block.get_unchecked(x * 3..y * 3) };
-                words(word, Self::tag_hint(entry.tag_id()), y - x, x);
+                words(word, Self::tag_hint(step.tag_id()), len, x);
                 x = y;
             }
             return;
@@ -978,24 +972,25 @@ impl Jieba {
 
         let mut left: Option<usize> = None;
         while x < n {
-            let entry = unsafe { *route.get_unchecked(x) };
-            let y = entry.end();
-            if y - x == 1 {
+            let step = unsafe { *steps.get_unchecked(x) };
+            let len = step.len();
+            let y = x + len;
+            if len == 1 {
                 if left.is_none() {
                     left = Some(x);
                 }
             } else {
                 if let Some(start) = left {
-                    self.cut_unjoined_static_pure3(sd, block, chars, route, start, x, words, hmm_context);
+                    self.cut_unjoined_static_pure3(sd, block, chars, steps, start, x, words, hmm_context);
                     left = None;
                 }
                 let word = unsafe { block.get_unchecked(x * 3..y * 3) };
-                words(word, Self::tag_hint(entry.tag_id()), y - x, x);
+                words(word, Self::tag_hint(step.tag_id()), len, x);
             }
             x = y;
         }
         if let Some(start) = left {
-            self.cut_unjoined_static_pure3(sd, block, chars, route, start, n, words, hmm_context);
+            self.cut_unjoined_static_pure3(sd, block, chars, steps, start, n, words, hmm_context);
         }
     }
 
@@ -1007,11 +1002,13 @@ impl Jieba {
         block: &'a str,
         chars: &[u16],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+        route: &mut StaticRouteScratch,
         hmm_context: &mut hmm::HmmContext,
     ) {
-        Self::ensure_static_route(route, chars.len());
-        self.cut_route_static_pure3_slice::<HMM>(sd, block, chars, words, route, hmm_context);
+        let n = chars.len();
+        route.ensure(n);
+        let steps = sd.calc_route_u16_slice::<true>(chars, &mut route.probs[..=n], &mut route.steps[..n]);
+        self.emit_route_static_pure3::<HMM>(sd, block, chars, steps, words, hmm_context);
     }
 
     #[cfg(feature = "default-dict")]
@@ -1022,14 +1019,14 @@ impl Jieba {
         sd: &StaticDict,
         block: &'a str,
         chars: &[u16],
-        route: &[StaticRouteEntry],
+        steps: &[StaticRouteStep],
         x: usize,
         y: usize,
         words: &mut impl FnMut(&'a str, i32, usize, usize),
         hmm_context: &mut hmm::HmmContext,
     ) {
         if y - x == 1 {
-            let tag = unsafe { route.get_unchecked(x).tag_id() };
+            let tag = unsafe { steps.get_unchecked(x).tag_id() };
             let word = unsafe { block.get_unchecked(x * 3..y * 3) };
             words(word, Self::tag_hint(tag), 1, x);
             return;
@@ -1038,14 +1035,14 @@ impl Jieba {
             self.hmm_cut_pure3(block, chars, x, y, words, hmm_context);
         } else {
             for pos in x..y {
-                let tag = unsafe { route.get_unchecked(pos).tag_id() };
+                let tag = unsafe { steps.get_unchecked(pos).tag_id() };
                 let word = unsafe { block.get_unchecked(pos * 3..(pos + 1) * 3) };
                 words(word, Self::tag_hint(tag), 1, pos);
             }
         }
     }
 
-    /// Segment a BMP block with explicit byte offsets using `StaticDict` into a pre-sized `route` slice.
+    /// Segment a BMP block with explicit byte offsets using `StaticDict` into pre-sized DP buffers.
     #[cfg(feature = "default-dict")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1056,36 +1053,38 @@ impl Jieba {
         chars: &[u16],
         offsets: &[u32],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut [std::mem::MaybeUninit<StaticRouteEntry>],
+        probs: &mut [std::mem::MaybeUninit<f64>],
+        steps: &mut [std::mem::MaybeUninit<StaticRouteStep>],
         hmm_context: &mut hmm::HmmContext,
     ) {
-        let route = sd.calc_route_u16_slice::<false>(chars, route);
+        let steps = sd.calc_route_u16_slice::<false>(chars, probs, steps);
         let n = chars.len();
         let byte_at = |idx: usize| offsets.get(idx).map_or(block.len(), |&o| o as usize);
         let mut x = 0;
         let mut left: Option<usize> = None;
 
         while x < n {
-            let entry = unsafe { *route.get_unchecked(x) };
-            let y = entry.end();
+            let step = unsafe { *steps.get_unchecked(x) };
+            let len = step.len();
+            let y = x + len;
             let c = chars[x];
             let is_ascii_alnum = c < 128 && (c as u8).is_ascii_alphanumeric();
 
-            if y - x == 1 && (HMM || is_ascii_alnum) {
+            if len == 1 && (HMM || is_ascii_alnum) {
                 if left.is_none() {
                     left = Some(x);
                 }
             } else {
                 if let Some(start) = left {
-                    self.cut_run_static_bmp::<HMM>(sd, block, chars, offsets, route, start, x, words, hmm_context);
+                    self.cut_run_static_bmp::<HMM>(sd, block, chars, offsets, steps, start, x, words, hmm_context);
                     left = None;
                 }
-                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(entry.tag_id()), y - x, x);
+                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(step.tag_id()), len, x);
             }
             x = y;
         }
         if let Some(start) = left {
-            self.cut_run_static_bmp::<HMM>(sd, block, chars, offsets, route, start, n, words, hmm_context);
+            self.cut_run_static_bmp::<HMM>(sd, block, chars, offsets, steps, start, n, words, hmm_context);
         }
     }
 
@@ -1098,11 +1097,21 @@ impl Jieba {
         chars: &[u16],
         offsets: &[u32],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+        route: &mut StaticRouteScratch,
         hmm_context: &mut hmm::HmmContext,
     ) {
-        Self::ensure_static_route(route, chars.len());
-        self.cut_route_static_bmp_slice::<HMM>(sd, block, chars, offsets, words, route, hmm_context);
+        let n = chars.len();
+        route.ensure(n);
+        self.cut_route_static_bmp_slice::<HMM>(
+            sd,
+            block,
+            chars,
+            offsets,
+            words,
+            &mut route.probs[..=n],
+            &mut route.steps[..n],
+            hmm_context,
+        );
     }
 
     #[cfg(feature = "default-dict")]
@@ -1114,7 +1123,7 @@ impl Jieba {
         block: &'a str,
         chars: &[u16],
         offsets: &[u32],
-        route: &[StaticRouteEntry],
+        steps: &[StaticRouteStep],
         x: usize,
         y: usize,
         words: &mut impl FnMut(&'a str, i32, usize, usize),
@@ -1123,18 +1132,18 @@ impl Jieba {
         let byte_at = |idx: usize| offsets.get(idx).map_or(block.len(), |&o| o as usize);
         if HMM {
             if y - x == 1 {
-                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(route[x].tag_id()), 1, x);
+                words(&block[byte_at(x)..byte_at(y)], Self::tag_hint(steps[x].tag_id()), 1, x);
             } else if !sd.contains_u16(&chars[x..y]) {
                 self.hmm_cut_bmp(block, chars, offsets, x, y, words, hmm_context);
             } else {
                 for pos in x..y {
-                    let hint = Self::tag_hint(route[pos].tag_id());
+                    let hint = Self::tag_hint(steps[pos].tag_id());
                     words(&block[byte_at(pos)..byte_at(pos + 1)], hint, 1, pos);
                 }
             }
         } else {
             let hint = if y - x == 1 {
-                Self::tag_hint(route[x].tag_id())
+                Self::tag_hint(steps[x].tag_id())
             } else {
                 NO_MATCH
             };
@@ -1150,7 +1159,7 @@ impl Jieba {
         block: &'a str,
         chars: &[(u32, char)],
         mapped: &[u16],
-        route: &[StaticRouteEntry],
+        steps: &[StaticRouteStep],
         x: usize,
         y: usize,
         words: &mut impl FnMut(&'a str, i32, usize, usize),
@@ -1159,18 +1168,18 @@ impl Jieba {
         if HMM {
             if y - x == 1 {
                 let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
-                words(w, Self::tag_hint(route[x].tag_id()), 1, x);
+                words(w, Self::tag_hint(steps[x].tag_id()), 1, x);
             } else if !sd.contains_u16(&mapped[x..y]) {
                 self.hmm_cut_full(block, chars, x, y, words, hmm_context);
             } else {
                 for pos in x..y {
                     let w = &block[Self::byte_at_full(block, chars, pos)..Self::byte_at_full(block, chars, pos + 1)];
-                    words(w, Self::tag_hint(route[pos].tag_id()), 1, pos);
+                    words(w, Self::tag_hint(steps[pos].tag_id()), 1, pos);
                 }
             }
         } else {
             let hint = if y - x == 1 {
-                Self::tag_hint(route[x].tag_id())
+                Self::tag_hint(steps[x].tag_id())
             } else {
                 NO_MATCH
             };
@@ -1189,7 +1198,7 @@ impl Jieba {
         block: &'a str,
         chars: &[(u32, char)],
         words: &mut impl FnMut(&'a str, i32, usize, usize),
-        route: &mut Vec<std::mem::MaybeUninit<StaticRouteEntry>>,
+        route: &mut StaticRouteScratch,
         hmm_context: &mut hmm::HmmContext,
     ) {
         // StaticDict contains 0 non-BMP characters, so any non-BMP char is OOV
@@ -1198,30 +1207,31 @@ impl Jieba {
             .iter()
             .map(|&(_, c)| if (c as u32) < 0x1_0000 { c as u16 } else { 0xFFFF })
             .collect();
-        let route = sd.calc_route_u16(&mapped, route);
+        let steps = sd.calc_route_u16(&mapped, route);
         let n = chars.len();
         let mut x = 0;
         let mut left: Option<usize> = None;
 
         while x < n {
-            let entry = route[x];
-            let y = entry.end();
-            if y - x == 1 && (HMM || chars[x].1.is_ascii_alphanumeric()) {
+            let step = steps[x];
+            let len = step.len();
+            let y = x + len;
+            if len == 1 && (HMM || chars[x].1.is_ascii_alphanumeric()) {
                 if left.is_none() {
                     left = Some(x);
                 }
             } else {
                 if let Some(start) = left {
-                    self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, route, start, x, words, hmm_context);
+                    self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, steps, start, x, words, hmm_context);
                     left = None;
                 }
                 let w = &block[Self::byte_at_full(block, chars, x)..Self::byte_at_full(block, chars, y)];
-                words(w, Self::tag_hint(entry.tag_id()), y - x, x);
+                words(w, Self::tag_hint(step.tag_id()), len, x);
             }
             x = y;
         }
         if let Some(start) = left {
-            self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, route, start, n, words, hmm_context);
+            self.cut_run_static_non_bmp::<HMM>(sd, block, chars, &mapped, steps, start, n, words, hmm_context);
         }
     }
 
@@ -1312,12 +1322,14 @@ impl Jieba {
             Option<BlockRef<'_>>,
         ),
     ) {
-        const STACK_LIMIT: usize = 256;
+        // Keep total stack frame strictly under 4 KiB (~3.7 KiB) across `cut`,
+        // `cut_for_search`, and `tag` so no stack-probe calls are emitted.
+        const STACK_LIMIT: usize = 208;
         let base = sentence.as_ptr() as usize;
         #[cfg_attr(not(feature = "default-dict"), allow(unused_mut))]
         let mut unicode_offset = 0;
 
-        // Stack-allocated fast path for short inputs (<= 256 bytes): avoids TLS
+        // Stack-allocated fast path for short inputs (<= 208 bytes): avoids TLS
         // `pthread_getspecific`, `RefCell`, `Vec` capacity checks, and `release_if_huge`.
         if sentence.len() <= STACK_LIMIT {
             match &self.dict {
@@ -1326,7 +1338,8 @@ impl Jieba {
                     use std::mem::MaybeUninit;
                     let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
                     let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
-                    let mut route_uninit = [MaybeUninit::<StaticRouteEntry>::uninit(); STACK_LIMIT + 1];
+                    let mut probs_uninit = [MaybeUninit::<f64>::uninit(); STACK_LIMIT + 1];
+                    let mut steps_uninit = [MaybeUninit::<StaticRouteStep>::uninit(); STACK_LIMIT];
                     let mut hmm_context = hmm::HmmContext::default();
                     let mut splitter = FastSplitter::<true>::new(sentence);
 
@@ -1342,6 +1355,11 @@ impl Jieba {
                                 // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
                                 let chars =
                                     unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
+                                let steps = sd.calc_route_u16_slice::<true>(
+                                    chars,
+                                    &mut probs_uninit[..=n],
+                                    &mut steps_uninit[..n],
+                                );
                                 let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                     emit(
                                         Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1350,21 +1368,21 @@ impl Jieba {
                                     );
                                 };
                                 if hmm {
-                                    self.cut_route_static_pure3_slice::<true>(
+                                    self.emit_route_static_pure3::<true>(
                                         sd,
                                         block,
                                         chars,
+                                        steps,
                                         &mut sink,
-                                        &mut route_uninit[..=n],
                                         &mut hmm_context,
                                     );
                                 } else {
-                                    self.cut_route_static_pure3_slice::<false>(
+                                    self.emit_route_static_pure3::<false>(
                                         sd,
                                         block,
                                         chars,
+                                        steps,
                                         &mut sink,
-                                        &mut route_uninit[..=n],
                                         &mut hmm_context,
                                     );
                                 }
@@ -1394,7 +1412,8 @@ impl Jieba {
                                         chars,
                                         offsets,
                                         &mut sink,
-                                        &mut route_uninit[..=n],
+                                        &mut probs_uninit[..=n],
+                                        &mut steps_uninit[..n],
                                         &mut hmm_context,
                                     );
                                 } else {
@@ -1404,7 +1423,8 @@ impl Jieba {
                                         chars,
                                         offsets,
                                         &mut sink,
-                                        &mut route_uninit[..=n],
+                                        &mut probs_uninit[..=n],
+                                        &mut steps_uninit[..n],
                                         &mut hmm_context,
                                     );
                                 }
@@ -2240,6 +2260,7 @@ impl Jieba {
     }
 
     /// Tag `sentence` and hand each tagged word to `emit` in order.
+    #[inline(always)]
     fn tag_each<'a>(&'a self, sentence: &'a str, hmm: bool, mut emit: impl FnMut(Tag<'a>)) {
         self.cut_each(sentence, hmm, |token, hint, block| {
             let word = token.word;
@@ -3456,6 +3477,16 @@ mod tests {
         assert!(static_jieba.has_word("中华人民共和国"));
         assert_eq!(static_jieba.suggest_freq("中出"), 348);
         assert!(static_jieba.suggest_freq("未登录词测试串") >= 1);
+        // Verify inline f64 `log_prob` reconstructs exact integer frequencies for every default dict word.
+        for line in crate::DEFAULT_DICT.lines() {
+            if let Some(w) = line.split_ascii_whitespace().next() {
+                assert_eq!(
+                    static_jieba.get_word_freq(w, 0),
+                    dyn_jieba.get_word_freq(w, 0),
+                    "freq mismatch for {w}"
+                );
+            }
+        }
         let mut cleared = Jieba::new();
         cleared.load_default_dict();
         assert!(cleared.has_word("中国"));
