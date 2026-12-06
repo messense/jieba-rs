@@ -104,9 +104,9 @@ impl RouteScratch {
     }
 }
 
-/// Depth-1 (root) entry: 16 bytes (power-of-2 aligned, inline `f64` `log_prob`).
+/// Depth-1 (root) entry: 16 bytes (16-byte aligned, inline `f64` `log_prob`).
 #[derive(Debug, Clone, Copy, Default)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub(crate) struct RootSlot {
     /// Pre-subtracted `ln(freq) - log_total`, or `NEG_INFINITY`.
     pub(crate) log_prob: f64,
@@ -145,10 +145,10 @@ impl RootSlot {
     }
 }
 
-/// Depth-2 AoS slot: 16 bytes (`key`, `meta`, `log_prob`) — power-of-2 aligned,
+/// Depth-2 AoS slot: 16 bytes (`key`, `meta`, `log_prob`) — 16-byte aligned,
 /// zero padding, never straddles a cache line.
 #[derive(Debug, Clone, Copy, Default)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub(crate) struct D2Slot {
     /// `0` for empty slot; otherwise `(d1_id << 16) | c2`.
     pub(crate) key: u32,
@@ -188,10 +188,10 @@ impl D2Slot {
     }
 }
 
-/// Depth-3+ AoS edge entry: 16 bytes (`log_prob`, `meta`, `ch`) — power-of-2
+/// Depth-3+ AoS edge entry: 16 bytes (`log_prob`, `meta`, `ch`) — 16-byte
 /// aligned, never straddles a cache line.
 #[derive(Clone, Copy, Default)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub(crate) struct D3Val {
     /// Pre-subtracted `ln(freq) - log_total`, or `NEG_INFINITY`.
     pub(crate) log_prob: f64,
@@ -203,6 +203,12 @@ pub(crate) struct D3Val {
     pub(crate) ch: u16,
     _pad: u16,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<RootSlot>() == 16 && std::mem::align_of::<RootSlot>() == 16);
+    assert!(std::mem::size_of::<D2Slot>() == 16 && std::mem::align_of::<D2Slot>() == 16);
+    assert!(std::mem::size_of::<D3Val>() == 16 && std::mem::align_of::<D3Val>() == 16);
+};
 
 impl D3Val {
     #[inline(always)]

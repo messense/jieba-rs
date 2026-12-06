@@ -10,7 +10,7 @@ pub(crate) const CJK_DECODE_MIN_BYTES: Option<usize> = Some(16);
 /// Decodes 4 main-block 3-byte CJK characters (12 bytes) per step using `i8x16_swizzle`.
 ///
 /// # Safety
-/// - `bytes` must be valid UTF-8 and `pos` must be on a UTF-8 char boundary.
+/// - `bytes` must be a prefix of valid UTF-8 and `pos` must be on a UTF-8 char boundary.
 /// - `dst` must have capacity for at least `(bytes.len() - pos) / 3` `u16`s.
 #[inline(always)]
 pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], mut pos: usize, dst: *mut u16) -> (usize, usize) {

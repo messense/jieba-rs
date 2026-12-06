@@ -16,6 +16,29 @@ pub(crate) fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+/// Inserts `node` into a tiny stack-allocated sorted top-k buffer (`buf[0]` is best,
+/// `buf[len - 1]` is worst according to `T::Ord` where smaller means better).
+#[inline(always)]
+pub(crate) fn insert_top_small<T: Ord + Copy>(buf: &mut [T], len: &mut usize, top_k: usize, node: T) {
+    let l = *len;
+    if l < top_k {
+        let mut i = l;
+        while i > 0 && node < buf[i - 1] {
+            buf[i] = buf[i - 1];
+            i -= 1;
+        }
+        buf[i] = node;
+        *len = l + 1;
+    } else if node < buf[l - 1] {
+        let mut i = l - 1;
+        while i > 0 && node < buf[i - 1] {
+            buf[i] = buf[i - 1];
+            i -= 1;
+        }
+        buf[i] = node;
+    }
+}
+
 pub static DEFAULT_STOP_WORDS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
     BTreeSet::from_iter(
         [

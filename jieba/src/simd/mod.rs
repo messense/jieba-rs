@@ -8,6 +8,7 @@
 //!    - `pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], pos: usize, dst: *mut u16) -> (usize, usize)` —
 //!      decodes runs of 3-byte main-block CJK (`U+4E00..=U+9FFF`) from
 //!      `bytes[pos..]` into `dst`, returning `(bytes_consumed, chars_written)`.
+//!      `bytes` must be a prefix of valid UTF-8 with `pos` on a UTF-8 char boundary.
 //!    - `pub(crate) unsafe fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State` —
 //!      4-state HMM Viterbi forward pass writing 4-bit predecessor masks into
 //!      `prev_bits[1..chars.len()]` and returning the best final state.
@@ -19,17 +20,17 @@
 
 pub(crate) mod scalar;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod aarch64;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm32;
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use aarch64 as active;
 #[cfg(not(any(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_feature = "neon"),
     target_arch = "x86_64",
     target_arch = "x86",
     all(target_arch = "wasm32", target_feature = "simd128"),

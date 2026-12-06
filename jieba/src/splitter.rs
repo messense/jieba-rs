@@ -32,14 +32,32 @@ pub(crate) enum BlockKind {
 }
 
 /// Reusable per-thread buffers for decoded characters of the current block.
+///
+/// Fields are private so only `FastSplitter` writes to `chars_u16`, maintaining
+/// the invariant that every stored `u16` is a valid non-surrogate BMP scalar value.
 #[derive(Default)]
 pub(crate) struct BlockBuf {
-    pub(crate) chars_u16: Vec<u16>,
-    pub(crate) offsets: Vec<u32>,
-    pub(crate) chars_full: Vec<(u32, char)>,
+    chars_u16: Vec<u16>,
+    offsets: Vec<u32>,
+    chars_full: Vec<(u32, char)>,
 }
 
 impl BlockBuf {
+    #[inline(always)]
+    pub(crate) fn chars_u16(&self) -> &[u16] {
+        &self.chars_u16
+    }
+
+    #[inline(always)]
+    pub(crate) fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
+    #[inline(always)]
+    pub(crate) fn chars_full(&self) -> &[(u32, char)] {
+        &self.chars_full
+    }
+
     pub(crate) fn release_if_huge(&mut self) {
         crate::release_if_huge(&mut self.chars_u16, crate::SCRATCH_BUDGET);
         crate::release_if_huge(&mut self.offsets, crate::SCRATCH_BUDGET);
@@ -56,13 +74,19 @@ impl BlockBuf {
         self.chars_full.reserve(self.chars_u16.len());
         match kind {
             BlockKind::Pure3Byte => {
+                assert!(
+                    self.chars_u16.len().saturating_mul(3) <= u32::MAX as usize,
+                    "matched block exceeds 4 GiB"
+                );
                 for (i, &cp) in self.chars_u16.iter().enumerate() {
+                    // SAFETY: `chars_u16` is private and only populated by `FastSplitter` with valid BMP chars.
                     let c = unsafe { char::from_u32_unchecked(cp as u32) };
                     self.chars_full.push(((i * 3) as u32, c));
                 }
             }
             BlockKind::Bmp { .. } => {
                 for (&o, &cp) in self.offsets.iter().zip(&self.chars_u16) {
+                    // SAFETY: `chars_u16` is private and only populated by `FastSplitter` with valid BMP chars.
                     let c = unsafe { char::from_u32_unchecked(cp as u32) };
                     self.chars_full.push((o, c));
                 }
@@ -347,6 +371,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
         let len = bytes.len();
 
         if (first_ch as u32) >= 0x1_0000 {
+            assert!(pos - start <= u32::MAX as usize, "matched block exceeds 4 GiB");
             buf.chars_full.clear();
             buf.chars_full.reserve(buf.chars_u16.len() + (len - pos).min(4096));
             for (i, &cp) in buf.chars_u16.iter().enumerate() {
@@ -360,6 +385,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
                 if !m {
                     break;
                 }
+                assert!(pos - start <= u32::MAX as usize, "matched block exceeds 4 GiB");
                 buf.chars_full.push(((pos - start) as u32, c));
                 pos += cl;
             }
@@ -367,6 +393,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             return BlockKind::NonBmp;
         }
 
+        assert!(pos - start <= u32::MAX as usize, "matched block exceeds 4 GiB");
         let already = buf.chars_u16.len();
         buf.offsets.clear();
         buf.offsets.reserve(already + (len - pos).min(4096));
@@ -383,6 +410,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             if !m {
                 break;
             }
+            assert!(pos - start <= u32::MAX as usize, "matched block exceeds 4 GiB");
             if (c as u32) >= 0x1_0000 {
                 buf.chars_full.clear();
                 buf.chars_full.reserve(buf.chars_u16.len() + (len - pos).min(4096));
@@ -397,6 +425,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
                     if !m2 {
                         break;
                     }
+                    assert!(pos - start <= u32::MAX as usize, "matched block exceeds 4 GiB");
                     buf.chars_full.push(((pos - start) as u32, c2));
                     pos += cl2;
                 }

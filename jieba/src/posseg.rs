@@ -91,7 +91,7 @@ pub(crate) fn load_posseg_data() -> PossegData {
     let n_rows = read_u32(bytes, 0) as usize;
     let n_pairs = read_u32(bytes, 4) as usize;
     let tags_len = read_u32(bytes, 8) as usize;
-    debug_assert_eq!(
+    assert_eq!(
         read_u32(bytes, 12),
         POSSEG_MAGIC,
         "posseg.bin format/endianness mismatch"

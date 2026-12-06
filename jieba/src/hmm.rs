@@ -188,22 +188,21 @@ fn prev_state_from_mask(mask: u8, curr: State) -> State {
     }
 }
 
-/// Emit spans decoded from a `best_path` over `chars[0..c_len]` with byte offsets given by `byte_at`.
+/// Emit spans decoded from a `best_path` with byte offsets given by `byte_at`.
 #[inline(always)]
 fn emit_path<'a>(
     text: &'a str,
     best_path: &[State],
-    c_len: usize,
     byte_at: impl Fn(usize) -> usize,
     words: &mut impl FnMut(&'a str, usize),
 ) {
+    let c_len = best_path.len();
     let mut begin_char = 0usize;
     let mut begin_byte = byte_at(0);
     let mut next_char = 0usize;
     let mut next_byte = begin_byte;
 
-    for i in 0..c_len {
-        let state = unsafe { *best_path.get_unchecked(i) };
+    for (i, &state) in best_path.iter().enumerate() {
         match state {
             State::Begin => {
                 begin_char = i;
@@ -232,19 +231,24 @@ fn emit_path<'a>(
     }
 }
 
-/// Forward pass + backtrack into caller-provided uninitialized stack `best_path[..chars.len()]`
-/// (requires `chars.len() <= 64`), returning the initialized slice.
+/// Forward pass + backtrack into caller-provided uninitialized stack `best_path[..chars.len()]`,
+/// returning the initialized slice.
+///
+/// # Safety
+///
+/// Caller must ensure `1 <= chars.len() <= 64`, `best_path.len() == chars.len()`, and
+/// every `ch` in `chars` is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 #[inline(always)]
-fn viterbi_decode_stack_u16<'a, P: HmmParams>(
+unsafe fn viterbi_decode_stack_u16<'a, P: HmmParams>(
     chars: &[u16],
     params: &P,
     best_path: &'a mut [MaybeUninit<State>],
 ) -> &'a [State] {
     const STACK_MAX: usize = 64;
     let c_len = chars.len();
-    debug_assert!(c_len <= STACK_MAX && best_path.len() == c_len);
+    debug_assert!(!chars.is_empty() && c_len <= STACK_MAX && best_path.len() == c_len);
     let mut prev_bits = [MaybeUninit::<u8>::uninit(); STACK_MAX];
-    // SAFETY: `cut_han_run_u16` passes a non-empty Han run (`HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`)
+    // SAFETY: caller guarantees non-empty Han run in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`,
     // and `prev_bits[..c_len].len() == c_len`.
     let mut curr = unsafe { params.viterbi_forward_u16(chars, &mut prev_bits[..c_len]) };
     unsafe { best_path.get_unchecked_mut(c_len - 1).write(curr) };
@@ -259,17 +263,23 @@ fn viterbi_decode_stack_u16<'a, P: HmmParams>(
 }
 
 /// Heap-backed Viterbi forward pass + backtrack for long Han runs (`> 64` chars).
+///
+/// # Safety
+///
+/// Caller must ensure `!chars.is_empty()` and every `ch` in `chars` is in
+/// `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 #[cold]
 #[inline(never)]
-fn viterbi_decode_heap_u16<P: HmmParams>(chars: &[u16], params: &P, hmm_context: &mut HmmContext) {
+unsafe fn viterbi_decode_heap_u16<P: HmmParams>(chars: &[u16], params: &P, hmm_context: &mut HmmContext) {
     let c_len = chars.len();
+    debug_assert!(!chars.is_empty());
     if hmm_context.prev_bits.len() < c_len {
         hmm_context.prev_bits.resize(c_len, MaybeUninit::uninit());
     }
     if hmm_context.best_path.len() < c_len {
         hmm_context.best_path.resize(c_len, State::Begin);
     }
-    // SAFETY: `cut_han_run_u16` passes a non-empty Han run (`HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`)
+    // SAFETY: caller guarantees non-empty Han run in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`,
     // and `prev_bits[..c_len].len() == c_len`.
     let mut curr = unsafe { params.viterbi_forward_u16(chars, &mut hmm_context.prev_bits[..c_len]) };
     hmm_context.best_path[c_len - 1] = curr;
@@ -282,8 +292,13 @@ fn viterbi_decode_heap_u16<P: HmmParams>(chars: &[u16], params: &P, hmm_context:
 }
 
 /// Cut a Han run `chars` (`len >= 2`) of `text` with byte offset mapper `byte_at`.
+///
+/// # Safety
+///
+/// Caller must ensure `chars.len() >= 2` and every `ch` in `chars` is in
+/// `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 #[inline]
-fn cut_han_run_u16<'a, P: HmmParams>(
+unsafe fn cut_han_run_u16<'a, P: HmmParams>(
     text: &'a str,
     chars: &[u16],
     byte_at: impl Fn(usize) -> usize,
@@ -292,6 +307,7 @@ fn cut_han_run_u16<'a, P: HmmParams>(
     hmm_context: &mut HmmContext,
 ) {
     let c_len = chars.len();
+    debug_assert!(c_len >= 2);
 
     // Ultra-fast register-only paths for 2-char and 3-char runs (the vast majority
     // of OOV runs in real Chinese text) on BuiltinHmm where INIT[E] == INIT[M] == MIN_FLOAT.
@@ -372,13 +388,16 @@ fn cut_han_run_u16<'a, P: HmmParams>(
     const STACK_MAX: usize = 64;
     if c_len <= STACK_MAX {
         let mut best_path = [MaybeUninit::<State>::uninit(); STACK_MAX];
-        let path_slice = viterbi_decode_stack_u16(chars, params, &mut best_path[..c_len]);
-        emit_path(text, path_slice, c_len, byte_at, words);
+        // SAFETY: `2 <= c_len <= STACK_MAX`, `best_path[..c_len].len() == c_len`, and
+        // caller guarantees every char is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
+        let path_slice = unsafe { viterbi_decode_stack_u16(chars, params, &mut best_path[..c_len]) };
+        emit_path(text, path_slice, byte_at, words);
         return;
     }
 
-    viterbi_decode_heap_u16(chars, params, hmm_context);
-    emit_path(text, &hmm_context.best_path[..c_len], c_len, byte_at, words);
+    // SAFETY: `c_len > STACK_MAX >= 1` and caller guarantees every char is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
+    unsafe { viterbi_decode_heap_u16(chars, params, hmm_context) };
+    emit_path(text, &hmm_context.best_path[..c_len], byte_at, words);
 }
 
 /// Cut a pure 3-byte BMP slice `chars` (where character `k` starts at byte
@@ -403,7 +422,10 @@ pub(crate) fn cut_u16_pure3<'a, P: HmmParams>(
         let end = base_byte + j * 3;
         if matched {
             if j - i > 1 {
-                cut_han_run_u16(text, &chars[i..j], |k| start + k * 3, words, params, hmm_context);
+                // SAFETY: `j - i >= 2` and every char in `chars[i..j]` passed `is_hmm_han_u16`.
+                unsafe {
+                    cut_han_run_u16(text, &chars[i..j], |k| start + k * 3, words, params, hmm_context);
+                }
             } else {
                 words(&text[start..end], 1);
             }
@@ -441,14 +463,17 @@ pub(crate) fn cut_u16_offsets<'a, P: HmmParams>(
         if matched {
             if j - i > 1 {
                 let sub_offsets = &offsets[i..j];
-                cut_han_run_u16(
-                    text,
-                    &chars[i..j],
-                    |k| sub_offsets.get(k).map_or(end, |&o| o as usize),
-                    words,
-                    params,
-                    hmm_context,
-                );
+                // SAFETY: `j - i >= 2` and every char in `chars[i..j]` passed `is_hmm_han_u16`.
+                unsafe {
+                    cut_han_run_u16(
+                        text,
+                        &chars[i..j],
+                        |k| sub_offsets.get(k).map_or(end, |&o| o as usize),
+                        words,
+                        params,
+                        hmm_context,
+                    );
+                }
             } else {
                 words(&text[start..end], 1);
             }
@@ -491,14 +516,17 @@ pub(crate) fn cut_with_allocated_memory<'a, P: HmmParams>(
                 u16_buf.clear();
                 u16_buf.extend(chars[i..j].iter().map(|&(_, c)| c as u16));
                 let sub = &chars[i..j];
-                cut_han_run_u16(
-                    text,
-                    &u16_buf,
-                    |k| sub.get(k).map_or(end, |&(o, _)| o as usize),
-                    words,
-                    params,
-                    hmm_context,
-                );
+                // SAFETY: `j - i >= 2` and every char in `chars[i..j]` passed `is_hmm_han`.
+                unsafe {
+                    cut_han_run_u16(
+                        text,
+                        &u16_buf,
+                        |k| sub.get(k).map_or(end, |&(o, _)| o as usize),
+                        words,
+                        params,
+                        hmm_context,
+                    );
+                }
             } else {
                 words(&text[start..end], 1);
             }

@@ -943,10 +943,16 @@ impl Jieba {
     }
 
     /// Emit tokens from a precomputed `StaticDict` route over a pure 3-byte CJK block.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `block.len() == chars.len() * 3`, every char in `chars` is a
+    /// 3-byte main-block CJK scalar value (`CJK_MIN..=CJK_MAX`), and `steps` is a valid
+    /// route returned by `StaticDict::calc_route_u16_slice` for `chars`.
     #[cfg(feature = "default-dict")]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn emit_route_static_pure3<'a, const HMM: bool>(
+    unsafe fn emit_route_static_pure3<'a, const HMM: bool>(
         &self,
         sd: &StaticDict,
         block: &'a str,
@@ -956,6 +962,7 @@ impl Jieba {
         hmm_context: &mut hmm::HmmContext,
     ) {
         let n = chars.len();
+        debug_assert!(block.len() == n * 3 && steps.len() >= n);
         let mut x = 0;
 
         if !HMM {
@@ -981,7 +988,10 @@ impl Jieba {
                 }
             } else {
                 if let Some(start) = left {
-                    self.cut_unjoined_static_pure3(sd, block, chars, steps, start, x, words, hmm_context);
+                    // SAFETY: `start < x <= n`, `block.len() == n * 3`, and `steps` is a valid route for `chars`.
+                    unsafe {
+                        self.cut_unjoined_static_pure3(sd, block, chars, steps, start, x, words, hmm_context);
+                    }
                     left = None;
                 }
                 let word = unsafe { block.get_unchecked(x * 3..y * 3) };
@@ -990,13 +1000,22 @@ impl Jieba {
             x = y;
         }
         if let Some(start) = left {
-            self.cut_unjoined_static_pure3(sd, block, chars, steps, start, n, words, hmm_context);
+            // SAFETY: `start < n`, `block.len() == n * 3`, and `steps` is a valid route for `chars`.
+            unsafe {
+                self.cut_unjoined_static_pure3(sd, block, chars, steps, start, n, words, hmm_context);
+            }
         }
     }
 
+    /// Compute and emit a `StaticDict` route over a pure 3-byte CJK block.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `block.len() == chars.len() * 3` and every char in `chars`
+    /// is a 3-byte main-block CJK scalar value (`CJK_MIN..=CJK_MAX`).
     #[cfg(feature = "default-dict")]
     #[allow(clippy::too_many_arguments)]
-    fn cut_route_static_pure3<'a, const HMM: bool>(
+    unsafe fn cut_route_static_pure3<'a, const HMM: bool>(
         &self,
         sd: &StaticDict,
         block: &'a str,
@@ -1006,16 +1025,24 @@ impl Jieba {
         hmm_context: &mut hmm::HmmContext,
     ) {
         let n = chars.len();
+        debug_assert_eq!(block.len(), n * 3);
         route.ensure(n);
-        // SAFETY: `route.ensure(n)` sizes `probs`/`steps`, and `Pure3Byte` chars are all in `CJK_MIN..=CJK_MAX`.
+        // SAFETY: `route.ensure(n)` sizes `probs`/`steps`, and caller guarantees `Pure3Byte` chars in `CJK_MIN..=CJK_MAX`.
         let steps = unsafe { sd.calc_route_u16_slice::<true>(chars, &mut route.probs[..=n], &mut route.steps[..n]) };
-        self.emit_route_static_pure3::<HMM>(sd, block, chars, steps, words, hmm_context);
+        // SAFETY: `block.len() == n * 3`, `chars` are `Pure3Byte`, and `steps` was just computed for `chars`.
+        unsafe {
+            self.emit_route_static_pure3::<HMM>(sd, block, chars, steps, words, hmm_context);
+        }
     }
 
+    /// # Safety
+    ///
+    /// Caller must ensure `x < y <= chars.len()`, `block.len() == chars.len() * 3`,
+    /// `steps.len() >= chars.len()`, and `chars` are 3-byte UTF-8 characters.
     #[cfg(feature = "default-dict")]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn cut_unjoined_static_pure3<'a>(
+    unsafe fn cut_unjoined_static_pure3<'a>(
         &self,
         sd: &StaticDict,
         block: &'a str,
@@ -1026,6 +1053,7 @@ impl Jieba {
         words: &mut impl FnMut(&'a str, i32, usize, usize),
         hmm_context: &mut hmm::HmmContext,
     ) {
+        debug_assert!(x < y && y <= chars.len() && block.len() == chars.len() * 3 && steps.len() >= chars.len());
         if y - x == 1 {
             let tag = unsafe { steps.get_unchecked(x).tag_id() };
             let word = unsafe { block.get_unchecked(x * 3..y * 3) };
@@ -1044,10 +1072,14 @@ impl Jieba {
     }
 
     /// Segment a BMP block with explicit byte offsets using `StaticDict` into pre-sized DP buffers.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `probs.len() > chars.len()` and `steps.len() >= chars.len()`.
     #[cfg(feature = "default-dict")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn cut_route_static_bmp_slice<'a, const HMM: bool>(
+    unsafe fn cut_route_static_bmp_slice<'a, const HMM: bool>(
         &self,
         sd: &StaticDict,
         block: &'a str,
@@ -1058,6 +1090,7 @@ impl Jieba {
         steps: &mut [std::mem::MaybeUninit<StaticRouteStep>],
         hmm_context: &mut hmm::HmmContext,
     ) {
+        debug_assert!(probs.len() > chars.len() && steps.len() >= chars.len());
         // SAFETY: caller provides `probs.len() > chars.len()` and `steps.len() >= chars.len()`, with `PURE_CJK = false`.
         let steps = unsafe { sd.calc_route_u16_slice::<false>(chars, probs, steps) };
         let n = chars.len();
@@ -1104,16 +1137,19 @@ impl Jieba {
     ) {
         let n = chars.len();
         route.ensure(n);
-        self.cut_route_static_bmp_slice::<HMM>(
-            sd,
-            block,
-            chars,
-            offsets,
-            words,
-            &mut route.probs[..=n],
-            &mut route.steps[..n],
-            hmm_context,
-        );
+        // SAFETY: `route.ensure(n)` sizes `probs` to `>= n + 1` and `steps` to `>= n`.
+        unsafe {
+            self.cut_route_static_bmp_slice::<HMM>(
+                sd,
+                block,
+                chars,
+                offsets,
+                words,
+                &mut route.probs[..=n],
+                &mut route.steps[..n],
+                hmm_context,
+            );
+        }
     }
 
     #[cfg(feature = "default-dict")]
@@ -1311,6 +1347,10 @@ impl Jieba {
         }
     }
 
+    /// Keep total stack frame strictly under 4 KiB (~3.7 KiB) across `cut`,
+    /// `cut_for_search`, and `tag` so no stack-probe calls are emitted.
+    const CUT_STACK_LIMIT: usize = 208;
+
     /// Segment `sentence` and hand each token to `emit` in order, along with
     /// a tag/word hint (`NO_MATCH` if not matched during route calc) and an
     /// optional `BlockRef` into the decoded block characters.
@@ -1324,29 +1364,26 @@ impl Jieba {
             Option<BlockRef<'_>>,
         ),
     ) {
-        // Keep total stack frame strictly under 4 KiB (~3.7 KiB) across `cut`,
-        // `cut_for_search`, and `tag` so no stack-probe calls are emitted.
-        const STACK_LIMIT: usize = 208;
         let base = sentence.as_ptr() as usize;
         #[cfg_attr(not(feature = "default-dict"), allow(unused_mut))]
         let mut unicode_offset = 0;
 
         // Stack-allocated fast path for short inputs (<= 208 bytes): avoids TLS
         // `pthread_getspecific`, `RefCell`, `Vec` capacity checks, and `release_if_huge`.
-        if sentence.len() <= STACK_LIMIT {
+        if sentence.len() <= Self::CUT_STACK_LIMIT {
             match &self.dict {
                 #[cfg(feature = "default-dict")]
                 Dict::Static(sd) => {
                     use std::mem::MaybeUninit;
-                    let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
-                    let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
-                    let mut probs_uninit = [MaybeUninit::<f64>::uninit(); STACK_LIMIT + 1];
-                    let mut steps_uninit = [MaybeUninit::<StaticRouteStep>::uninit(); STACK_LIMIT];
+                    let mut chars_uninit = [MaybeUninit::<u16>::uninit(); Self::CUT_STACK_LIMIT];
+                    let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); Self::CUT_STACK_LIMIT];
+                    let mut probs_uninit = [MaybeUninit::<f64>::uninit(); Self::CUT_STACK_LIMIT + 1];
+                    let mut steps_uninit = [MaybeUninit::<StaticRouteStep>::uninit(); Self::CUT_STACK_LIMIT];
                     let mut hmm_context = hmm::HmmContext::default();
                     let mut splitter = FastSplitter::<true>::new(sentence);
 
                     loop {
-                        // SAFETY: `sentence.len() <= STACK_LIMIT == chars_uninit.len() == offsets_uninit.len()`.
+                        // SAFETY: `sentence.len() <= CUT_STACK_LIMIT == chars_uninit.len() == offsets_uninit.len()`.
                         match unsafe { splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) } {
                             Ok(None) => return,
                             Err(()) => {
@@ -1374,24 +1411,28 @@ impl Jieba {
                                         Some(BlockRef::Pure3Byte { chars, start }),
                                     );
                                 };
-                                if hmm {
-                                    self.emit_route_static_pure3::<true>(
-                                        sd,
-                                        block,
-                                        chars,
-                                        steps,
-                                        &mut sink,
-                                        &mut hmm_context,
-                                    );
-                                } else {
-                                    self.emit_route_static_pure3::<false>(
-                                        sd,
-                                        block,
-                                        chars,
-                                        steps,
-                                        &mut sink,
-                                        &mut hmm_context,
-                                    );
+                                // SAFETY: `block` is `Pure3Byte` (`block.len() == n * 3`, `chars` in `CJK_MIN..=CJK_MAX`)
+                                // and `steps` was just computed for `chars`.
+                                unsafe {
+                                    if hmm {
+                                        self.emit_route_static_pure3::<true>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            steps,
+                                            &mut sink,
+                                            &mut hmm_context,
+                                        );
+                                    } else {
+                                        self.emit_route_static_pure3::<false>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            steps,
+                                            &mut sink,
+                                            &mut hmm_context,
+                                        );
+                                    }
                                 }
                             }
                             Ok(Some((FastBlock::Matched(block, BlockKind::Bmp { has_ascii }), n))) => {
@@ -1412,28 +1453,31 @@ impl Jieba {
                                         }),
                                     );
                                 };
-                                if hmm {
-                                    self.cut_route_static_bmp_slice::<true>(
-                                        sd,
-                                        block,
-                                        chars,
-                                        offsets,
-                                        &mut sink,
-                                        &mut probs_uninit[..=n],
-                                        &mut steps_uninit[..n],
-                                        &mut hmm_context,
-                                    );
-                                } else {
-                                    self.cut_route_static_bmp_slice::<false>(
-                                        sd,
-                                        block,
-                                        chars,
-                                        offsets,
-                                        &mut sink,
-                                        &mut probs_uninit[..=n],
-                                        &mut steps_uninit[..n],
-                                        &mut hmm_context,
-                                    );
+                                // SAFETY: `probs_uninit[..=n].len() == n + 1` and `steps_uninit[..n].len() == n`.
+                                unsafe {
+                                    if hmm {
+                                        self.cut_route_static_bmp_slice::<true>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            offsets,
+                                            &mut sink,
+                                            &mut probs_uninit[..=n],
+                                            &mut steps_uninit[..n],
+                                            &mut hmm_context,
+                                        );
+                                    } else {
+                                        self.cut_route_static_bmp_slice::<false>(
+                                            sd,
+                                            block,
+                                            chars,
+                                            offsets,
+                                            &mut sink,
+                                            &mut probs_uninit[..=n],
+                                            &mut steps_uninit[..n],
+                                            &mut hmm_context,
+                                        );
+                                    }
                                 }
                             }
                             Ok(Some((FastBlock::Matched(_, BlockKind::NonBmp), _))) => unreachable!(),
@@ -1446,7 +1490,8 @@ impl Jieba {
                     }
                 }
                 Dict::Dynamic(dd) if dd.records.is_empty() && hmm => {
-                    self.cut_each_empty_hmm_stack(sentence, base, emit);
+                    // SAFETY: `sentence.len() <= Self::CUT_STACK_LIMIT` checked above.
+                    unsafe { self.cut_each_empty_hmm_stack(sentence, base, emit) };
                     return;
                 }
                 _ => {}
@@ -1456,22 +1501,27 @@ impl Jieba {
         self.cut_each_tls(sentence, base, unicode_offset, hmm, emit);
     }
 
+    /// Stack-backed HMM-only segmentation for short inputs on an empty dictionary.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `sentence.len() <= Self::CUT_STACK_LIMIT`.
     #[inline(never)]
-    fn cut_each_empty_hmm_stack<'a>(
+    unsafe fn cut_each_empty_hmm_stack<'a>(
         &self,
         sentence: &'a str,
         base: usize,
         mut emit: impl FnMut(Token<'a>, i32, Option<BlockRef<'_>>),
     ) {
         use std::mem::MaybeUninit;
-        const STACK_LIMIT: usize = 256;
+        debug_assert!(sentence.len() <= Self::CUT_STACK_LIMIT);
         let mut unicode_offset = 0;
-        let mut chars_uninit = [MaybeUninit::<u16>::uninit(); STACK_LIMIT];
-        let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); STACK_LIMIT];
+        let mut chars_uninit = [MaybeUninit::<u16>::uninit(); Self::CUT_STACK_LIMIT];
+        let mut offsets_uninit = [MaybeUninit::<u32>::uninit(); Self::CUT_STACK_LIMIT];
         let mut hmm_context = hmm::HmmContext::default();
         let mut splitter = FastSplitter::<true>::new(sentence);
         loop {
-            // SAFETY: caller guarantees `sentence.len() <= STACK_LIMIT == chars_uninit.len() == offsets_uninit.len()`.
+            // SAFETY: caller guarantees `sentence.len() <= CUT_STACK_LIMIT == chars_uninit.len() == offsets_uninit.len()`.
             match unsafe { splitter.next_block_stack(&mut chars_uninit, &mut offsets_uninit) } {
                 Ok(None) => return,
                 Err(()) => {
@@ -1554,7 +1604,7 @@ impl Jieba {
                             #[cfg(feature = "default-dict")]
                             Dict::Static(sd) => match kind {
                                 BlockKind::Pure3Byte => {
-                                    let chars: &[u16] = &buf.chars_u16;
+                                    let chars: &[u16] = buf.chars_u16();
                                     let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                         emit(
                                             Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1562,29 +1612,32 @@ impl Jieba {
                                             Some(BlockRef::Pure3Byte { chars, start }),
                                         );
                                     };
-                                    if hmm {
-                                        self.cut_route_static_pure3::<true>(
-                                            sd,
-                                            block,
-                                            chars,
-                                            &mut sink,
-                                            route_static,
-                                            hmm_context,
-                                        );
-                                    } else {
-                                        self.cut_route_static_pure3::<false>(
-                                            sd,
-                                            block,
-                                            chars,
-                                            &mut sink,
-                                            route_static,
-                                            hmm_context,
-                                        );
+                                    // SAFETY: `Pure3Byte` block has `block.len() == chars.len() * 3` and all chars in `CJK_MIN..=CJK_MAX`.
+                                    unsafe {
+                                        if hmm {
+                                            self.cut_route_static_pure3::<true>(
+                                                sd,
+                                                block,
+                                                chars,
+                                                &mut sink,
+                                                route_static,
+                                                hmm_context,
+                                            );
+                                        } else {
+                                            self.cut_route_static_pure3::<false>(
+                                                sd,
+                                                block,
+                                                chars,
+                                                &mut sink,
+                                                route_static,
+                                                hmm_context,
+                                            );
+                                        }
                                     }
                                 }
                                 BlockKind::Bmp { has_ascii } => {
-                                    let chars: &[u16] = &buf.chars_u16;
-                                    let offsets: &[u32] = &buf.offsets;
+                                    let chars: &[u16] = buf.chars_u16();
+                                    let offsets: &[u32] = buf.offsets();
                                     let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                         emit(
                                             Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1620,7 +1673,7 @@ impl Jieba {
                                     }
                                 }
                                 BlockKind::NonBmp => {
-                                    let chars: &[(u32, char)] = &buf.chars_full;
+                                    let chars: &[(u32, char)] = buf.chars_full();
                                     let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                         emit(
                                             Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1655,7 +1708,7 @@ impl Jieba {
                                 if dd.records.is_empty() && hmm {
                                     match kind {
                                         BlockKind::Pure3Byte => {
-                                            let chars: &[u16] = &buf.chars_u16;
+                                            let chars: &[u16] = buf.chars_u16();
                                             let n = chars.len();
                                             let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                                 emit(
@@ -1676,8 +1729,8 @@ impl Jieba {
                                             }
                                         }
                                         BlockKind::Bmp { has_ascii } => {
-                                            let chars: &[u16] = &buf.chars_u16;
-                                            let offsets: &[u32] = &buf.offsets;
+                                            let chars: &[u16] = buf.chars_u16();
+                                            let offsets: &[u32] = buf.offsets();
                                             let n = chars.len();
                                             let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                                 emit(
@@ -1703,7 +1756,7 @@ impl Jieba {
                                             }
                                         }
                                         BlockKind::NonBmp => {
-                                            let chars: &[(u32, char)] = &buf.chars_full;
+                                            let chars: &[(u32, char)] = buf.chars_full();
                                             let n = chars.len();
                                             let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                                 emit(
@@ -1726,7 +1779,7 @@ impl Jieba {
                                     }
                                 } else {
                                     buf.ensure_chars_full(kind);
-                                    let chars: &[(u32, char)] = &buf.chars_full;
+                                    let chars: &[(u32, char)] = buf.chars_full();
                                     let mut sink = |word: &'a str, hint: i32, count: usize, start: usize| {
                                         emit(
                                             Self::make_token_incremental(word, base, &mut unicode_offset, count),
@@ -1768,9 +1821,13 @@ impl Jieba {
         tokens
     }
 
+    /// # Safety
+    ///
+    /// Caller must ensure `block.len() == chars.len() * 3` and every char in `chars`
+    /// is a 3-byte main-block CJK scalar value (`CJK_MIN..=CJK_MAX`).
     #[cfg(feature = "default-dict")]
     #[inline(always)]
-    fn emit_static_cut_all_pure3<'a>(
+    unsafe fn emit_static_cut_all_pure3<'a>(
         sd: &StaticDict,
         block: &'a str,
         chars: &[u16],
@@ -1778,7 +1835,8 @@ impl Jieba {
         block_unicode_start: usize,
         tokens: &mut Vec<Token<'a>>,
     ) {
-        // SAFETY: `Pure3Byte` chars are all in `CJK_MIN..=CJK_MAX`.
+        debug_assert_eq!(block.len(), chars.len() * 3);
+        // SAFETY: caller guarantees `Pure3Byte` chars are all in `CJK_MIN..=CJK_MAX` and `block.len() == chars.len() * 3`.
         unsafe {
             sd.for_each_prefix_u16::<true>(chars, |idx, end| {
                 let bs_rel = idx * 3;
@@ -1858,14 +1916,19 @@ impl Jieba {
                         // SAFETY: `next_block_stack` initialized `chars_uninit[..n]`.
                         let chars = unsafe { std::slice::from_raw_parts(chars_uninit.as_ptr() as *const u16, n) };
                         match kind {
-                            BlockKind::Pure3Byte => Self::emit_static_cut_all_pure3(
-                                sd,
-                                block,
-                                chars,
-                                byte_offset_in_sentence,
-                                block_unicode_start,
-                                &mut tokens,
-                            ),
+                            BlockKind::Pure3Byte => {
+                                // SAFETY: `Pure3Byte` block has `block.len() == chars.len() * 3` and all chars in `CJK_MIN..=CJK_MAX`.
+                                unsafe {
+                                    Self::emit_static_cut_all_pure3(
+                                        sd,
+                                        block,
+                                        chars,
+                                        byte_offset_in_sentence,
+                                        block_unicode_start,
+                                        &mut tokens,
+                                    );
+                                }
+                            }
                             BlockKind::Bmp { .. } => {
                                 // SAFETY: `next_block_stack` initialized `offsets_uninit[..n]` for `BlockKind::Bmp`.
                                 let offsets =
@@ -1967,32 +2030,35 @@ impl Jieba {
                             #[cfg(feature = "default-dict")]
                             Dict::Static(sd) => match kind {
                                 BlockKind::Pure3Byte => {
-                                    let chars = &buf.chars_u16;
+                                    let chars = buf.chars_u16();
                                     unicode_offset += chars.len();
-                                    Self::emit_static_cut_all_pure3(
-                                        sd,
-                                        block,
-                                        chars,
-                                        byte_offset_in_sentence,
-                                        block_unicode_start,
-                                        tokens,
-                                    );
+                                    // SAFETY: `Pure3Byte` block has `block.len() == chars.len() * 3` and all chars in `CJK_MIN..=CJK_MAX`.
+                                    unsafe {
+                                        Self::emit_static_cut_all_pure3(
+                                            sd,
+                                            block,
+                                            chars,
+                                            byte_offset_in_sentence,
+                                            block_unicode_start,
+                                            tokens,
+                                        );
+                                    }
                                 }
                                 BlockKind::Bmp { .. } => {
-                                    let chars = &buf.chars_u16;
+                                    let chars = buf.chars_u16();
                                     unicode_offset += chars.len();
                                     Self::emit_static_cut_all_bmp(
                                         sd,
                                         block,
                                         chars,
-                                        &buf.offsets,
+                                        buf.offsets(),
                                         byte_offset_in_sentence,
                                         block_unicode_start,
                                         tokens,
                                     );
                                 }
                                 BlockKind::NonBmp => {
-                                    let chars = &buf.chars_full;
+                                    let chars = buf.chars_full();
                                     unicode_offset += chars.len();
                                     let mapped: Vec<u16> = chars
                                         .iter()
@@ -2018,7 +2084,7 @@ impl Jieba {
                             },
                             Dict::Dynamic(dd) => {
                                 buf.ensure_chars_full(kind);
-                                let chars = &buf.chars_full;
+                                let chars = buf.chars_full();
                                 unicode_offset += chars.len();
                                 dd.trie.for_each_prefix_at_every_char(chars, |idx, end, _| {
                                     let byte_start = chars[idx].0 as usize;
@@ -2248,13 +2314,18 @@ impl Jieba {
 
     /// Resolve a token's tag using the hint from `cut_each`.
     #[inline(always)]
-    pub(crate) fn resolve_tag<'a>(&'a self, word: &str, hint: i32, _is_unmatched: bool) -> &'a str {
+    pub(crate) fn resolve_tag<'a>(
+        &'a self,
+        word: &str,
+        hint: i32,
+        #[cfg_attr(not(feature = "default-dict"), allow(unused_variables))] is_unmatched: bool,
+    ) -> &'a str {
         match &self.dict {
             #[cfg(feature = "default-dict")]
             Dict::Static(sd) => {
                 if hint != NO_MATCH {
                     sd.tag_str(hint as u8)
-                } else if _is_unmatched {
+                } else if is_unmatched {
                     // Default dictionary contains no single unmatched punctuation/whitespace tokens.
                     "x"
                 } else {

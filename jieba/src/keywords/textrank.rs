@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 
 use ordered_float::OrderedFloat;
 
-use super::{Keyword, KeywordExtract, KeywordExtractConfig, KeywordExtractConfigBuilder, hash_str};
+use super::{Keyword, KeywordExtract, KeywordExtractConfig, KeywordExtractConfigBuilder, hash_str, insert_top_small};
 use crate::FxHashMap as HashMap;
 use crate::Jieba;
 
@@ -139,27 +139,6 @@ impl PartialOrd for HeapNode {
     }
 }
 
-#[inline(always)]
-fn insert_top_small(buf: &mut [HeapNode], len: &mut usize, top_k: usize, node: HeapNode) {
-    let l = *len;
-    if l < top_k {
-        let mut i = l;
-        while i > 0 && node < buf[i - 1] {
-            buf[i] = buf[i - 1];
-            i -= 1;
-        }
-        buf[i] = node;
-        *len = l + 1;
-    } else if node < buf[l - 1] {
-        let mut i = l - 1;
-        while i > 0 && node < buf[i - 1] {
-            buf[i] = buf[i - 1];
-            i -= 1;
-        }
-        buf[i] = node;
-    }
-}
-
 const EMPTY_SLOT: u8 = u8::MAX;
 const REJECTED_ID: u8 = 0xFE;
 
@@ -169,14 +148,33 @@ struct Spilled<'a> {
     candidate_ids: Vec<Option<usize>>,
 }
 
+/// # Safety
+///
+/// The prefixes `small_seen_uninit[..small_seen_len]`, `small_unique_uninit[..small_unique_len]`,
+/// and `small_cands_uninit[..small_cands_len]` must be fully initialized.
 #[cold]
 #[inline(never)]
-fn spill_textrank<'a>(
-    small_seen: &[(&'a str, u64, u8)],
-    small_unique: &[(&'a str, i32)],
-    small_cands: &[u8],
+unsafe fn spill_textrank<'a>(
+    small_seen_uninit: &[std::mem::MaybeUninit<(&'a str, u64, u8)>],
+    small_seen_len: usize,
+    small_unique_uninit: &[std::mem::MaybeUninit<(&'a str, i32)>],
+    small_unique_len: usize,
+    small_cands_uninit: &[std::mem::MaybeUninit<u8>],
+    small_cands_len: usize,
     sentence_len: usize,
 ) -> Spilled<'a> {
+    debug_assert!(
+        small_seen_len <= small_seen_uninit.len()
+            && small_unique_len <= small_unique_uninit.len()
+            && small_cands_len <= small_cands_uninit.len()
+    );
+    // SAFETY: caller guarantees the prefix `0..*_len` of each slice is initialized.
+    let small_seen =
+        unsafe { std::slice::from_raw_parts(small_seen_uninit.as_ptr() as *const (&'a str, u64, u8), small_seen_len) };
+    let small_unique =
+        unsafe { std::slice::from_raw_parts(small_unique_uninit.as_ptr() as *const (&'a str, i32), small_unique_len) };
+    let small_cands = unsafe { std::slice::from_raw_parts(small_cands_uninit.as_ptr() as *const u8, small_cands_len) };
+
     let tokens_guess = (sentence_len / 4).max(small_cands.len() + 1);
     let words_guess = (tokens_guess / 2).clamp(small_seen.len() + 1, MAX_INITIAL_WORDS);
     let mut word2id: HashMap<&str, Option<usize>> =
@@ -346,16 +344,17 @@ impl KeywordExtract for TextRank {
                     assigned
                 } else {
                     // SAFETY: prefixes `0..small_*_len` are fully initialized.
-                    let seen_slice = unsafe {
-                        std::slice::from_raw_parts(small_seen_uninit.as_ptr() as *const (&str, u64, u8), small_seen_len)
+                    let mut sp = unsafe {
+                        spill_textrank(
+                            &small_seen_uninit,
+                            small_seen_len,
+                            &small_unique_uninit,
+                            small_unique_len,
+                            &small_cands_uninit,
+                            small_cands_len,
+                            sentence.len(),
+                        )
                     };
-                    let unique_slice = unsafe {
-                        std::slice::from_raw_parts(small_unique_uninit.as_ptr() as *const (&str, i32), small_unique_len)
-                    };
-                    let cands_slice = unsafe {
-                        std::slice::from_raw_parts(small_cands_uninit.as_ptr() as *const u8, small_cands_len)
-                    };
-                    let mut sp = spill_textrank(seen_slice, unique_slice, cands_slice, sentence.len());
                     let next_id = sp.unique_words.len();
                     let cur_id = allowed(w, hint).then(|| {
                         sp.unique_words.push((w, hint));
@@ -375,15 +374,17 @@ impl KeywordExtract for TextRank {
                 small_cands_len += 1;
             } else {
                 // SAFETY: prefixes `0..small_*_len` are fully initialized.
-                let seen_slice = unsafe {
-                    std::slice::from_raw_parts(small_seen_uninit.as_ptr() as *const (&str, u64, u8), small_seen_len)
+                let mut sp = unsafe {
+                    spill_textrank(
+                        &small_seen_uninit,
+                        small_seen_len,
+                        &small_unique_uninit,
+                        small_unique_len,
+                        &small_cands_uninit,
+                        small_cands_len,
+                        sentence.len(),
+                    )
                 };
-                let unique_slice = unsafe {
-                    std::slice::from_raw_parts(small_unique_uninit.as_ptr() as *const (&str, i32), small_unique_len)
-                };
-                let cands_slice =
-                    unsafe { std::slice::from_raw_parts(small_cands_uninit.as_ptr() as *const u8, small_cands_len) };
-                let mut sp = spill_textrank(seen_slice, unique_slice, cands_slice, sentence.len());
                 sp.candidate_ids.push(if id_byte >= REJECTED_ID {
                     None
                 } else {

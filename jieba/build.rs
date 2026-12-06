@@ -169,12 +169,13 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
 
     for (ch, pairs) in all_rows {
         assert!(ch < 0x1_0000, "unexpected non-BMP char in posseg.txt: U+{ch:X}");
-        let start = states_flat.len() as u32;
+        let start = u32::try_from(states_flat.len()).expect("posseg states_flat exceeds u32::MAX");
         let mut bounds = [0u16; NUM_POS + 1];
         for pos in 0..NUM_POS {
-            bounds[pos + 1] = pairs.partition_point(|&(s, _)| (s as usize) / NUM_TAGS <= pos) as u16;
+            let count = pairs.partition_point(|&(s, _)| (s as usize) / NUM_TAGS <= pos);
+            bounds[pos + 1] = u16::try_from(count).expect("posseg row exceeds u16::MAX states");
         }
-        let row_idx = rows_meta.len() as u16;
+        let row_idx = u16::try_from(rows_meta.len()).expect("posseg unique chars exceed u16::MAX");
         rows_meta.push((start, bounds));
         char_index[ch as usize] = row_idx;
         for (s, em) in pairs {
@@ -213,7 +214,7 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
 
     let mut tags_buf = Vec::new();
     for tag in &tags {
-        tags_buf.push(tag.len() as u8);
+        tags_buf.push(u8::try_from(tag.len()).expect("posseg tag exceeds u8::MAX bytes"));
         tags_buf.extend_from_slice(tag.as_bytes());
     }
 
@@ -224,9 +225,15 @@ fn compile_posseg(src_path: &Path, out_path: &Path) {
         }
     };
 
-    push_u32(&mut buf, rows_meta.len() as u32);
-    push_u32(&mut buf, states_flat.len() as u32);
-    push_u32(&mut buf, tags_buf.len() as u32);
+    push_u32(
+        &mut buf,
+        u32::try_from(rows_meta.len()).expect("rows_meta len overflow"),
+    );
+    push_u32(
+        &mut buf,
+        u32::try_from(states_flat.len()).expect("states_flat len overflow"),
+    );
+    push_u32(&mut buf, u32::try_from(tags_buf.len()).expect("tags_buf len overflow"));
     push_u32(&mut buf, POSSEG_MAGIC);
 
     // 1. start_prob
