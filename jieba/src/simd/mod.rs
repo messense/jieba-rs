@@ -2,21 +2,22 @@
 //!
 //! # Adding a new SIMD architecture
 //!
-//! 1. Create `src/simd/<arch>.rs` implementing the three items below:
+//! 1. Create `src/simd/<arch>.rs` implementing:
 //!    - `pub(crate) const CJK_DECODE_MIN_BYTES: Option<usize>` — minimum remaining
 //!      input bytes required to invoke `decode_cjk_main` (`None` if unsupported).
 //!    - `pub(crate) unsafe fn decode_cjk_main(bytes: &[u8], pos: usize, dst: *mut u16) -> (usize, usize)` —
-//!      decodes runs of 3-byte main-block CJK (`U+4E00..=U+9FFF`) from
-//!      `bytes[pos..]` into `dst`, returning `(bytes_consumed, chars_written)`.
+//!      decodes runs of 3-byte main-block CJK (`U+4E00..=U+9FFF`, UTF-8 `E4 B8 80..=E9 BF BF`)
+//!      from `bytes[pos..]` into `dst`, returning `(bytes_consumed, chars_written)`.
 //!      `bytes` must be a prefix of valid UTF-8 with `pos` on a UTF-8 char boundary.
 //!    - `pub(crate) unsafe fn viterbi_forward_u16(chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State` —
 //!      4-state HMM Viterbi forward pass writing 4-bit predecessor masks into
-//!      `prev_bits[1..chars.len()]` and returning the best final state.
-//!      Caller guarantees `!chars.is_empty()`, `prev_bits.len() >= chars.len()`,
-//!      and every `ch` in `chars` is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
-//! 2. Wire the new module in the `#[cfg]` dispatch block below.
+//!      `prev_bits[1..chars.len()]` (bit `s` set iff `PREV_STATE_0[s]` strictly beats `PREV_STATE_1[s]`)
+//!      and returning the best terminal state (`End` vs `Single`).
+//! 2. Wire the module in the `#[cfg]` dispatch block below.
 //!
-//! Callers ([`crate::splitter`], [`crate::hmm`]) stay completely architecture-agnostic.
+//! Callers ([`crate::splitter`], [`crate::hmm`]) stay architecture-agnostic.
+
+use crate::hmm::State;
 
 pub(crate) mod scalar;
 
@@ -25,7 +26,13 @@ mod aarch64;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm32;
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-mod x86;
+pub(crate) mod x86;
+
+/// Choose the terminal Viterbi state (`End` vs `Single`), breaking ties toward `Single`.
+#[inline(always)]
+pub(super) fn end_state(end: f32, single: f32) -> State {
+    if end > single { State::End } else { State::Single }
+}
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use aarch64 as active;
@@ -103,5 +110,23 @@ mod tests {
             let scalar_init: Vec<u8> = scalar_bits.iter().map(|b| unsafe { b.assume_init() }).collect();
             assert_eq!(simd_init, scalar_init, "backpointer bits mismatch for {text}");
         }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[test]
+    fn test_ssse3_cjk_decode_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("ssse3") {
+            return;
+        }
+        let text = "\u{4E00}\u{4E01}\u{4FFF}\u{5000}\u{6C49}\u{8BED}\u{9FFE}\u{9FFF}，abc";
+        let expected: Vec<u16> = text
+            .chars()
+            .take_while(|&c| matches!(c, '\u{4E00}'..='\u{9FFF}'))
+            .map(|c| c as u16)
+            .collect();
+        let mut out = vec![0u16; text.len()];
+        let (b_adv, c_adv) = unsafe { x86::decode_cjk_main_ssse3(text.as_bytes(), 0, out.as_mut_ptr()) };
+        assert_eq!(b_adv, c_adv * 3);
+        assert_eq!(&out[..c_adv], &expected[..c_adv]);
     }
 }

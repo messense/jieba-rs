@@ -4,175 +4,109 @@ use std::collections::BTreeMap;
 const HMM_HAN_MIN: u32 = 0x4E00;
 const HMM_HAN_MAX: u32 = 0x9FD5;
 
-struct ParsedHmmModel {
-    init_probs: Vec<String>,
-    trans_probs: Vec<Vec<String>>,
-    emit_probs: BTreeMap<u32, [String; 4]>,
+struct ParsedHmm {
+    init: Vec<String>,
+    trans: Vec<Vec<String>>,
+    emit: BTreeMap<u32, [String; 4]>,
 }
 
-fn parse_hmm_model(format_prob: impl Fn(&str) -> String) -> ParsedHmmModel {
-    let hmm_data = include_str!("hmm.model");
-    let mut lines = hmm_data.lines().skip_while(|x| x.starts_with('#'));
-
-    let init_probs: Vec<String> = lines
-        .next()
-        .expect("Failed to read initial probabilities from hmm.model")
-        .split_whitespace()
-        .map(&format_prob)
-        .collect();
-
-    let trans_probs: Vec<Vec<String>> = lines
+fn parse_hmm(fmt: impl Fn(&str) -> String) -> ParsedHmm {
+    let mut lines = include_str!("hmm.model").lines().filter(|l| !l.starts_with('#'));
+    let init = lines.next().unwrap().split_whitespace().map(&fmt).collect();
+    let trans = lines
         .by_ref()
-        .skip_while(|x| x.starts_with('#'))
-        .take_while(|x| !x.starts_with('#'))
-        .map(|line| line.split_whitespace().map(&format_prob).collect())
+        .take(4)
+        .map(|l| l.split_whitespace().map(&fmt).collect())
         .collect();
-
-    let mut emit_probs: BTreeMap<u32, [String; 4]> = BTreeMap::new();
-    for (i, line) in lines.filter(|x| !x.starts_with('#')).enumerate() {
-        for word_prob in line.split(',') {
-            let mut parts = word_prob.split(':');
-            let word = parts.next().unwrap();
-            let prob = parts.next().unwrap();
-            // All emit keys are single characters.
-            let ch = word.chars().next().unwrap() as u32;
-            let probs = emit_probs
-                .entry(ch)
-                .or_insert_with(|| std::array::from_fn(|_| "MIN_FLOAT".to_string()));
-            probs[i] = format_prob(prob);
+    let mut emit: BTreeMap<u32, [String; 4]> = BTreeMap::new();
+    for (i, line) in lines.enumerate() {
+        for pair in line.split(',') {
+            let (w, p) = pair.split_once(':').unwrap();
+            emit.entry(w.chars().next().unwrap() as u32)
+                .or_insert_with(|| std::array::from_fn(|_| "MIN_FLOAT".into()))[i] = fmt(p);
         }
     }
-
-    ParsedHmmModel {
-        init_probs,
-        trans_probs,
-        emit_probs,
-    }
+    ParsedHmm { init, trans, emit }
 }
 
-fn format_f32_prob(s: &str) -> String {
-    let v: f64 = s.trim().parse().expect("invalid float in hmm.model");
-    if v <= -1.0e19 {
-        "MIN_FLOAT".to_string()
-    } else {
-        format!("{:?}f32", v as f32)
-    }
+fn emit_header(model: &ParsedHmm, ty: &str) -> String {
+    let rows: Vec<String> = model.trans.iter().map(|r| format!("[{}]", r.join(", "))).collect();
+    format!(
+        "#[allow(clippy::style)]\npub static INITIAL_PROBS: [{ty}; 4] = [{}];\n\
+         #[allow(clippy::style)]\npub static TRANS_PROBS: [[{ty}; 4]; 4] = [{}];\n\
+         pub const HMM_HAN_MIN: char = '\\u{{{HMM_HAN_MIN:X}}}';\n\
+         pub const HMM_HAN_MAX: char = '\\u{{{HMM_HAN_MAX:X}}}';\n",
+        model.init.join(", "),
+        rows.join(", ")
+    )
 }
 
+/// Generates `f64` HMM tables from the embedded `hmm.model`.
 #[proc_macro]
 pub fn generate_hmm_data(_input: TokenStream) -> TokenStream {
-    let model = parse_hmm_model(|s| s.to_string());
-    let mut output = String::new();
-
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str("pub static INITIAL_PROBS: [f64; 4] = [");
-    output.push_str(&model.init_probs.join(", "));
-    output.push_str("];\n\n");
-
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str("pub static TRANS_PROBS: [[f64; 4]; 4] = [");
-    for row in &model.trans_probs {
-        output.push('[');
-        output.push_str(&row.join(", "));
-        output.push_str("],\n");
+    let model = parse_hmm(str::to_string);
+    let in_range: Vec<_> = model.emit.range(HMM_HAN_MIN..=HMM_HAN_MAX).collect();
+    let min_ch = *in_range[0].0;
+    let max_ch = *in_range.last().unwrap().0;
+    let mut idx = vec![u16::MAX; (max_ch - min_ch + 1) as usize];
+    for (row, &(&ch, _)) in in_range.iter().enumerate() {
+        idx[(ch - min_ch) as usize] = row as u16;
     }
-    output.push_str("];\n\n");
-
-    // The segmenter only runs the HMM over `[HMM_HAN_MIN-HMM_HAN_MAX]`
-    // blocks (the range is emitted for it to use), so the emission table is
-    // a direct index over that range: `EMIT_INDEX` maps `ch - EMIT_MIN_CHAR`
-    // to a row of `EMIT_PROBS`, or `EMIT_NONE`. Keys outside the range can
-    // never be looked up and are dropped.
-    let in_range: Vec<(u32, &[String; 4])> = model
-        .emit_probs
-        .iter()
-        .map(|(&ch, probs)| (ch, probs))
-        .filter(|(ch, _)| (HMM_HAN_MIN..=HMM_HAN_MAX).contains(ch))
-        .collect();
-    let min_char = in_range.first().map_or(HMM_HAN_MIN, |(ch, _)| *ch);
-    let max_char = in_range.last().map_or(HMM_HAN_MIN, |(ch, _)| *ch);
-    let index_len = (max_char - min_char + 1) as usize;
-    assert!(
-        in_range.len() < u16::MAX as usize,
-        "too many HMM emission entries for a u16 index"
-    );
-
-    let mut index = vec![u16::MAX; index_len];
-    for (row, (ch, _)) in in_range.iter().enumerate() {
-        index[(ch - min_char) as usize] = row as u16;
-    }
-
-    output.push_str(&format!("pub const HMM_HAN_MIN: char = '\\u{{{HMM_HAN_MIN:X}}}';\n"));
-    output.push_str(&format!("pub const HMM_HAN_MAX: char = '\\u{{{HMM_HAN_MAX:X}}}';\n"));
-    output.push_str(&format!("pub const EMIT_MIN_CHAR: u32 = {min_char:#x};\n"));
-    output.push_str("pub const EMIT_NONE: u16 = u16::MAX;\n\n");
-
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str(&format!("pub static EMIT_INDEX: [u16; {index_len}] = ["));
-    for (i, row) in index.iter().enumerate() {
-        if i % 32 == 0 {
-            output.push('\n');
-        }
-        output.push_str(&row.to_string());
-        output.push(',');
-    }
-    output.push_str("\n];\n\n");
-
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str(&format!("pub static EMIT_PROBS: [[f64; 4]; {}] = [\n", in_range.len()));
-    for (_, probs) in &in_range {
-        output.push_str(&format!("[{}, {}, {}, {}],\n", probs[0], probs[1], probs[2], probs[3]));
-    }
-    output.push_str("];\n\n");
-
-    output.parse().unwrap()
+    format!(
+        "{}\npub const EMIT_MIN_CHAR: u32 = {min_ch:#x};\npub const EMIT_NONE: u16 = u16::MAX;\n\
+         #[allow(clippy::style)]\npub static EMIT_INDEX: [u16; {}] = [{}];\n\
+         #[allow(clippy::style)]\npub static EMIT_PROBS: [[f64; 4]; {}] = [{}];\n",
+        emit_header(&model, "f64"),
+        idx.len(),
+        idx.iter().map(u16::to_string).collect::<Vec<_>>().join(","),
+        in_range.len(),
+        in_range
+            .iter()
+            .map(|(_, p)| format!("[{}]", p.join(", ")))
+            .collect::<Vec<_>>()
+            .join(",\n"),
+    )
+    .parse()
+    .unwrap()
 }
 
-/// Generates compact `f32` HMM tables with a direct 16-byte-aligned lookup table
-/// over `U+4E00..=U+9FD5` for SIMD Viterbi decoding.
+/// Generates compact 16-byte-aligned `f32` HMM tables over `U+4E00..=U+9FD5` for SIMD Viterbi decoding.
+///
+/// State indices are `Begin = 0, End = 1, Middle = 2, Single = 3`.
+/// Each state has exactly two allowed predecessors:
+/// - `PREV_STATE_0 = [End(1), Begin(0), Begin(0), End(1)]` -> `TRANS0`
+/// - `PREV_STATE_1 = [Single(3), Middle(2), Middle(2), Single(3)]` -> `TRANS1`
 #[proc_macro]
 pub fn generate_hmm_f32_data(_input: TokenStream) -> TokenStream {
-    let model = parse_hmm_model(format_f32_prob);
-    let mut output = String::with_capacity(512 * 1024);
-
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str("pub static INITIAL_PROBS: [f32; 4] = [");
-    output.push_str(&model.init_probs.join(", "));
-    output.push_str("];\n\n");
-
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str("pub static TRANS_PROBS: [[f32; 4]; 4] = [");
-    for row in &model.trans_probs {
-        output.push('[');
-        output.push_str(&row.join(", "));
-        output.push_str("],\n");
-    }
-    output.push_str("];\n\n");
-
-    // Direct 1-load lookup table over `[HMM_HAN_MIN..=HMM_HAN_MAX]` (20,950 × 16 bytes = 335 KiB,
-    // half the size of the previous `EMIT_INDEX` + `f64` `EMIT_PROBS` and eliminating the dependent load).
-    let table_len = (HMM_HAN_MAX - HMM_HAN_MIN + 1) as usize;
-
-    output.push_str(&format!("pub const HMM_HAN_MIN: char = '\\u{{{HMM_HAN_MIN:X}}}';\n"));
-    output.push_str(&format!("pub const HMM_HAN_MAX: char = '\\u{{{HMM_HAN_MAX:X}}}';\n"));
-    output.push_str(&format!("pub const HMM_HAN_MIN_U16: u16 = {HMM_HAN_MIN:#x};\n"));
-    output.push_str(&format!("pub const HMM_HAN_MAX_U16: u16 = {HMM_HAN_MAX:#x};\n\n"));
-
-    output.push_str("#[repr(align(16))]\n");
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str(&format!(
-        "pub struct AlignedEmitTable(pub [[f32; 4]; {table_len}]);\n\n"
-    ));
-    output.push_str("#[allow(clippy::style)]\n");
-    output.push_str("pub static EMIT_TABLE: AlignedEmitTable = AlignedEmitTable([\n");
+    let model = parse_hmm(|s| match s.trim().parse::<f64>().unwrap() {
+        v if v <= -1.0e19 => "MIN_FLOAT".into(),
+        v => format!("{:?}f32", v as f32),
+    });
+    let t = &model.trans;
+    let len = (HMM_HAN_MAX - HMM_HAN_MIN + 1) as usize;
+    let mut out = format!(
+        "{}#[allow(clippy::style)]\npub static TRANS0: [f32; 4] = [{}, {}, {}, {}];\n\
+         #[allow(clippy::style)]\npub static TRANS1: [f32; 4] = [{}, {}, {}, {}];\n\
+         pub const HMM_HAN_MIN_U16: u16 = {HMM_HAN_MIN:#x};\n\
+         pub const HMM_HAN_MAX_U16: u16 = {HMM_HAN_MAX:#x};\n\
+         #[repr(align(16))]\n#[allow(clippy::style)]\npub struct AlignedEmitTable(pub [[f32; 4]; {len}]);\n\
+         #[allow(clippy::style)]\npub static EMIT_TABLE: AlignedEmitTable = AlignedEmitTable([\n",
+        emit_header(&model, "f32"),
+        t[1][0],
+        t[0][1],
+        t[0][2],
+        t[1][3],
+        t[3][0],
+        t[2][1],
+        t[2][2],
+        t[3][3]
+    );
     for cp in HMM_HAN_MIN..=HMM_HAN_MAX {
-        if let Some(probs) = model.emit_probs.get(&cp) {
-            output.push_str(&format!("[{}, {}, {}, {}],\n", probs[0], probs[1], probs[2], probs[3]));
-        } else {
-            output.push_str("[MIN_FLOAT; 4],\n");
+        match model.emit.get(&cp) {
+            Some(p) => out.push_str(&format!("[{}],\n", p.join(", "))),
+            None => out.push_str("[MIN_FLOAT; 4],\n"),
         }
     }
-    output.push_str("]);\n\n");
-
-    output.parse().unwrap()
+    out.push_str("]);\n");
+    out.parse().unwrap()
 }
