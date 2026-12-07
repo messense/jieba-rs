@@ -88,6 +88,9 @@ impl Default for FfiStr {
 
 impl FfiStr {
     pub fn from_string(s: String) -> Self {
+        // A boxed `str` is allocated with exact capacity == `len`, so `free` can
+        // reconstruct the exact layout from `(data, len)` alone. `shrink_to_fit`
+        // gives no such guarantee and would risk freeing with the wrong layout (UB).
         let s: Box<str> = s.into_boxed_str();
         let len = s.len();
         Self {
@@ -175,22 +178,22 @@ fn into_c_words<S: Into<String>>(iter: impl IntoIterator<Item = S>) -> *mut CJie
 }
 
 /// # Safety
-/// `jieba`, `(s, len)`, and `(ap, ap_len)` must be valid.
+/// `jieba`, `(s, len)`, and `(allowed_pos, allowed_pos_len)` must be valid.
 unsafe fn extract_kw(
     jieba: &Jieba,
     s: *const c_char,
     len: usize,
     top_k: usize,
-    ap: *const *const c_char,
-    ap_len: usize,
-    ext: &impl KeywordExtract,
+    allowed_pos: *const *const c_char,
+    allowed_pos_len: usize,
+    extractor: &impl KeywordExtract,
 ) -> *mut CJiebaWords {
-    // SAFETY: caller guarantees `(s, len)` and `(ap, ap_len)` are valid for reads.
-    let (s, pos) = unsafe {
-        let pos = if ap_len == 0 || ap.is_null() {
+    // SAFETY: caller guarantees `(s, len)` and `(allowed_pos, allowed_pos_len)` are valid for reads.
+    let (text, pos) = unsafe {
+        let pos = if allowed_pos_len == 0 || allowed_pos.is_null() {
             Vec::new()
         } else {
-            std::slice::from_raw_parts(ap, ap_len)
+            std::slice::from_raw_parts(allowed_pos, allowed_pos_len)
                 .iter()
                 .map(|&p| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
                 .collect()
@@ -198,7 +201,8 @@ unsafe fn extract_kw(
         (str_arg(s, len), pos)
     };
     into_c_words(
-        ext.extract_keywords(jieba, &s, top_k, pos)
+        extractor
+            .extract_keywords(jieba, &text, top_k, pos)
             .into_iter()
             .map(|k| k.keyword),
     )

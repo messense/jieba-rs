@@ -10,45 +10,80 @@ use super::{
     collect_top_keywords,
 };
 use crate::FxHashMap as HashMap;
-use crate::Jieba;
+use crate::{Jieba, TagHint};
 
 flate!(static DEFAULT_IDF: str from "src/data/idf.txt" with zstd);
 
-type IdfSlot = (u64, u64, f64);
-
-/// Pack a `1..=15`-byte key into `(k0, k1)` with `len` in the top byte of `k1` (non-zero).
+/// Inline 128-bit key for short (`1..=15`-byte) IDF words.
 ///
-/// # Safety
-/// `1 <= b.len() <= 15`.
-#[inline(always)]
-unsafe fn pack_idf_key(b: &[u8]) -> (u64, u64) {
-    let (p, n, hi) = (b.as_ptr(), b.len(), (b.len() as u64) << 56);
-    // SAFETY: caller guarantees `1 <= n <= 15`, so every unaligned read lies within `b[..n]`.
-    unsafe {
-        if (4..=8).contains(&n) {
-            let lo = (p as *const u32).read_unaligned().to_le() as u64;
-            let top = (p.add(n - 4) as *const u32).read_unaligned().to_le() as u64;
-            (lo | (top << ((n - 4) * 8)), hi)
-        } else if n > 8 {
-            let k0 = (p as *const u64).read_unaligned().to_le();
-            let tail = (p.add(n - 8) as *const u64).read_unaligned().to_le() >> ((16 - n) * 8);
-            (k0, tail | hi)
-        } else {
-            let mut k0 = *p as u64;
-            if n >= 2 {
-                k0 |= (*p.add(1) as u64) << 8;
-            }
-            if n == 3 {
-                k0 |= (*p.add(2) as u64) << 16;
-            }
-            (k0, hi)
+/// Byte length (`1..=15`) is stored in the top byte of `hi`, so `hi == 0`
+/// unambiguously marks an empty slot in [`StaticIdf`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdfKey {
+    lo: u64,
+    hi: u64,
+}
+
+impl IdfKey {
+    const EMPTY: Self = Self { lo: 0, hi: 0 };
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.hi == 0
+    }
+
+    /// Pack a `1..=15`-byte word into an inline key; returns `None` for empty or `> 15`-byte words.
+    #[inline(always)]
+    fn pack(word: &str) -> Option<Self> {
+        let b = word.as_bytes();
+        let n = b.len();
+        if n == 0 || n > 15 {
+            return None;
         }
+        let p = b.as_ptr();
+        let len_tag = (n as u64) << 56;
+        // SAFETY: `1 <= n <= 15`, so every unaligned read stays within `b[..n]`.
+        let (lo, hi) = unsafe {
+            if (4..=8).contains(&n) {
+                let first = (p as *const u32).read_unaligned().to_le() as u64;
+                let last = (p.add(n - 4) as *const u32).read_unaligned().to_le() as u64;
+                (first | (last << ((n - 4) * 8)), len_tag)
+            } else if n > 8 {
+                let first = (p as *const u64).read_unaligned().to_le();
+                let tail = (p.add(n - 8) as *const u64).read_unaligned().to_le() >> ((16 - n) * 8);
+                (first, tail | len_tag)
+            } else {
+                let mut lo = *p as u64;
+                if n >= 2 {
+                    lo |= (*p.add(1) as u64) << 8;
+                }
+                if n == 3 {
+                    lo |= (*p.add(2) as u64) << 16;
+                }
+                (lo, len_tag)
+            }
+        };
+        Some(Self { lo, hi })
+    }
+
+    #[inline(always)]
+    fn hash(self) -> usize {
+        (self.lo.wrapping_mul(0x517c_c1b7_2722_0a95) ^ self.hi.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(27)
+            as usize
     }
 }
 
-#[inline(always)]
-fn hash_idf_key(k0: u64, k1: u64) -> usize {
-    (k0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ k1.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(27) as usize
+#[derive(Clone, Copy)]
+struct IdfSlot {
+    key: IdfKey,
+    idf: f64,
+}
+
+impl IdfSlot {
+    const EMPTY: Self = Self {
+        key: IdfKey::EMPTY,
+        idf: 0.0,
+    };
 }
 
 struct StaticIdf {
@@ -74,25 +109,22 @@ impl StaticIdf {
         let est = bytecount::count(dict.as_bytes(), b'\n') + 1;
         let cap = (est * 2).next_power_of_two().max(64);
         let mask = cap - 1;
-        let (mut slots, mut long, mut idfs) = (
-            vec![(0, 0, 0.0); cap].into_boxed_slice(),
-            HashMap::default(),
-            Vec::with_capacity(est),
-        );
+        let mut slots = vec![IdfSlot::EMPTY; cap].into_boxed_slice();
+        let mut long = HashMap::default();
+        let mut idfs = Vec::with_capacity(est);
+
         for line in dict.lines() {
             let mut parts = line.split_ascii_whitespace();
             let (Some(word), Some(idf)) = (parts.next(), parts.next().and_then(|x| x.parse::<f64>().ok())) else {
                 continue;
             };
             idfs.push(OrderedFloat(idf));
-            if !word.is_empty() && word.len() <= 15 {
-                // SAFETY: `1 <= word.len() <= 15`.
-                let (k0, k1) = unsafe { pack_idf_key(word.as_bytes()) };
-                let mut i = hash_idf_key(k0, k1) & mask;
-                while slots[i].1 != 0 && (slots[i].0 != k0 || slots[i].1 != k1) {
+            if let Some(key) = IdfKey::pack(word) {
+                let mut i = key.hash() & mask;
+                while !slots[i].key.is_empty() && slots[i].key != key {
                     i = (i + 1) & mask;
                 }
-                slots[i] = (k0, k1, idf);
+                slots[i] = IdfSlot { key, idf };
             } else {
                 long.insert(word, idf);
             }
@@ -107,20 +139,17 @@ impl StaticIdf {
 
     #[inline(always)]
     fn get(&self, word: &str) -> Option<f64> {
-        let b = word.as_bytes();
-        if b.is_empty() || b.len() > 15 {
+        let Some(key) = IdfKey::pack(word) else {
             return self.long.get(word).copied();
-        }
-        // SAFETY: `1 <= b.len() <= 15`.
-        let (k0, k1) = unsafe { pack_idf_key(b) };
-        let mut i = hash_idf_key(k0, k1) & self.mask;
+        };
+        let mut i = key.hash() & self.mask;
         loop {
             // SAFETY: `i` is masked by `self.mask = self.slots.len() - 1`, and the table always has empty slots.
-            let (sk0, sk1, idf) = unsafe { *self.slots.get_unchecked(i) };
-            if sk0 == k0 && sk1 == k1 {
-                return Some(idf);
+            let slot = unsafe { *self.slots.get_unchecked(i) };
+            if slot.key == key {
+                return Some(slot.idf);
             }
-            if sk1 == 0 {
+            if slot.key.is_empty() {
                 return None;
             }
             i = (i + 1) & self.mask;
@@ -163,15 +192,18 @@ impl TfIdf {
     /// Merge entries from `dict` into the IDF table.
     ///
     /// ```
+    /// # #[cfg(feature = "default-dict")] {
     /// use jieba_rs::{Jieba, KeywordExtract, KeywordExtractConfig, TfIdf};
     /// let jieba = Jieba::default();
     /// let mut tfidf = TfIdf::new(Some(&mut "生化学 13.900677652\n".as_bytes()), KeywordExtractConfig::default());
     /// assert_eq!(tfidf.extract_keywords(&jieba, "生化学不是光化学的,", 3, vec![])[0].keyword, "不是");
     /// tfidf.load_dict(&mut "光化学 99.123456789\n".as_bytes()).unwrap();
     /// assert_eq!(tfidf.extract_keywords(&jieba, "生化学不是光化学的,", 1, vec![])[0].weight, 33.041152263);
+    /// # }
     /// ```
     pub fn load_dict(&mut self, dict: &mut impl BufRead) -> io::Result<()> {
-        let (mut buf, mut idfs) = (String::new(), Vec::new());
+        let mut buf = String::new();
+        let mut idfs = Vec::new();
         while dict.read_line(&mut buf)? > 0 {
             let mut parts = buf.split_whitespace();
             if let (Some(word), Some(idf)) = (parts.next(), parts.next().and_then(|x| x.parse::<f64>().ok())) {
@@ -209,7 +241,7 @@ impl Default for TfIdf {
     }
 }
 
-type TermEntry<'a> = SmallEntry<'a, (u32, i32)>;
+type TermEntry<'a> = SmallEntry<'a, (u32, TagHint)>;
 
 impl TfIdf {
     #[inline(always)]
@@ -236,7 +268,9 @@ impl TfIdf {
         if total == 0 {
             return Vec::new();
         }
-        let (total_f64, has_custom, def) = (total as f64, !self.idf_dict.is_empty(), self.default_idf.as_deref());
+        let total_f64 = total as f64;
+        let has_custom = !self.idf_dict.is_empty();
+        let def = self.default_idf.as_deref();
         let mut kws = collect_top_keywords(
             jieba,
             top_k,
@@ -259,7 +293,7 @@ impl TfIdf {
 
 #[cold]
 #[inline(never)]
-fn spill_terms<'a>(init: &[TermEntry<'a>], w: &'a str, hint: i32) -> Box<HashMap<&'a str, (u32, i32)>> {
+fn spill_terms<'a>(init: &[TermEntry<'a>], w: &'a str, hint: TagHint) -> Box<HashMap<&'a str, (u32, TagHint)>> {
     let mut m: HashMap<_, _> = init.iter().copied().collect();
     m.insert(w, (1, hint));
     Box::new(m)
@@ -267,7 +301,7 @@ fn spill_terms<'a>(init: &[TermEntry<'a>], w: &'a str, hint: i32) -> Box<HashMap
 
 #[cold]
 #[inline(never)]
-fn insert_spilled<'a>(sp: &mut HashMap<&'a str, (u32, i32)>, w: &'a str, hint: i32) {
+fn insert_spilled<'a>(sp: &mut HashMap<&'a str, (u32, TagHint)>, w: &'a str, hint: TagHint) {
     sp.entry(w).or_insert((0, hint)).0 += 1;
 }
 
@@ -275,6 +309,7 @@ impl KeywordExtract for TfIdf {
     /// Extract the `top_k` keywords from `sentence` using TF-IDF, optionally filtered by `allowed_pos`.
     ///
     /// ```
+    /// # #[cfg(feature = "default-dict")] {
     /// use jieba_rs::{Jieba, KeywordExtract, TfIdf};
     /// let jieba = Jieba::new();
     /// let top_k = TfIdf::default().extract_keywords(
@@ -283,13 +318,14 @@ impl KeywordExtract for TfIdf {
     ///     3, vec![],
     /// );
     /// assert_eq!(top_k.iter().map(|x| &x.keyword).collect::<Vec<_>>(), vec!["北京烤鸭", "纽约", "天气"]);
+    /// # }
     /// ```
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword> {
         if top_k == 0 {
             return Vec::new();
         }
-        let mut table: SmallWordTable<'_, (u32, i32), 32, 64> = SmallWordTable::new();
-        let mut spilled: Option<Box<HashMap<&str, (u32, i32)>>> = None;
+        let mut table: SmallWordTable<'_, (u32, TagHint), 32, 64> = SmallWordTable::new();
+        let mut spilled: Option<Box<HashMap<&str, (u32, TagHint)>>> = None;
 
         jieba.cut_each(sentence, self.config.use_hmm(), |t, hint, _| {
             if !self.config.is_keyword_with_len(t.word, t.end - t.start) {

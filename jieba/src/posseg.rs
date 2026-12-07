@@ -1,17 +1,14 @@
 #![cfg(feature = "default-dict")]
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::FxHashMap;
-
-const MIN_FLOAT: f32 = -1.0e20;
-const NUM_POS: usize = 4;
-const NUM_TAGS: usize = 64;
-const NUM_STATES: usize = NUM_POS * NUM_TAGS;
-const HALF_STATES: usize = NUM_STATES / 2;
-const CHAR_INDEX_LEN: usize = 0x1_0000;
-const PREV_POS: [[usize; 2]; NUM_POS] = [[2, 3], [0, 1], [0, 1], [2, 3]];
+use crate::posseg_format::{
+    CHAR_INDEX_LEN, HALF_STATES, MIN_FLOAT, NUM_POS, NUM_STATES, NUM_TAGS, POS_B, POS_E, POS_S, POSSEG_MAGIC, PREV_POS,
+    half_state_index, state_pos, state_tag,
+};
+use crate::scratch::{Pooled, ScratchBuf, release_if_huge};
 
 #[repr(C, align(4))]
 struct AlignedBytes<const N: usize>([u8; N]);
@@ -34,7 +31,8 @@ static POSSEG: OnceLock<PossegData> = OnceLock::new();
 /// Reinterpret `len` elements of `T` from 4-byte aligned `bytes[*off..]` and advance `*off` (padded to 4).
 ///
 /// # Safety
-/// `bytes.as_ptr()` and `*off` must be 4-byte aligned, `align_of::<T>() <= 4`, and the slice must hold valid native-endian `T`s.
+/// `bytes.as_ptr()` and `*off` must be 4-byte aligned, `align_of::<T>() <= 4`,
+/// and the slice must hold valid native-endian `T`s.
 unsafe fn take_slice<T>(bytes: &'static [u8], off: &mut usize, len: usize) -> &'static [T] {
     let byte_len = len * std::mem::size_of::<T>();
     let ptr = bytes[*off..*off + byte_len].as_ptr() as *const T;
@@ -44,11 +42,16 @@ unsafe fn take_slice<T>(bytes: &'static [u8], off: &mut usize, len: usize) -> &'
 }
 
 pub(crate) fn load_posseg_data() -> PossegData {
-    let (bytes, mut off): (&'static [u8], usize) = (&POSSEG_ALIGNED.0, 0);
+    let bytes: &'static [u8] = &POSSEG_ALIGNED.0;
+    let mut off = 0usize;
+
     // SAFETY: `build.rs` writes 4-byte aligned target-native-endian sections matching `POSSEG_MAGIC`.
     let hdr = unsafe { take_slice::<u32>(bytes, &mut off, 4) };
-    let (n_offs, n_pairs, tags_len) = (hdr[0] as usize, hdr[1] as usize, hdr[2] as usize);
-    assert_eq!(hdr[3], 0x504F_5332);
+    let n_offs = hdr[0] as usize;
+    let n_pairs = hdr[1] as usize;
+    let tags_len = hdr[2] as usize;
+    assert_eq!(hdr[3], POSSEG_MAGIC, "posseg.bin format/endianness mismatch");
+
     // SAFETY: each section has align <= 4 and exact target-native layout verified by `POSSEG_MAGIC`.
     let (start_prob, trans_prob, emits, row_offsets, char_index, states) = unsafe {
         (
@@ -62,14 +65,21 @@ pub(crate) fn load_posseg_data() -> PossegData {
             take_slice::<u8>(bytes, &mut off, n_pairs),
         )
     };
-    let (tags_bytes, mut cursor) = (&bytes[off..off + tags_len], 0);
+
+    let tags_bytes = &bytes[off..off + tags_len];
+    off += (tags_len + 3) & !3;
+    assert_eq!(off, bytes.len(), "unexpected trailing bytes in posseg.bin");
+
+    let mut cursor = 0usize;
     let tags = std::array::from_fn(|_| {
         let len = tags_bytes[cursor] as usize;
-        // SAFETY: `build.rs` writes valid UTF-8 tag slices from `posseg.txt`.
-        let s = unsafe { std::str::from_utf8_unchecked(&tags_bytes[cursor + 1..cursor + 1 + len]) };
+        let s = std::str::from_utf8(&tags_bytes[cursor + 1..cursor + 1 + len])
+            .expect("invalid UTF-8 in posseg.bin tag table");
         cursor += 1 + len;
         s
     });
+    assert_eq!(cursor, tags_bytes.len(), "corrupt tag table in posseg.bin");
+
     PossegData {
         tags,
         start_prob,
@@ -85,8 +95,9 @@ impl PossegData {
     #[inline(always)]
     fn states_for(&self, ch: char) -> (&[u8], &[f32]) {
         let ri = self.char_index.get(ch as usize).copied().unwrap_or(0) as usize;
-        let (s, e) = (self.row_offsets[ri] as usize, self.row_offsets[ri + 1] as usize);
-        (&self.states[s..e], &self.emits[s..e])
+        let start = self.row_offsets[ri] as usize;
+        let end = self.row_offsets[ri + 1] as usize;
+        (&self.states[start..end], &self.emits[start..end])
     }
 }
 
@@ -100,16 +111,29 @@ struct TlsState {
     cache: FxHashMap<Box<str>, &'static str>,
 }
 
-fn pos_bounds(states: &[(u8, f32)]) -> [u16; NUM_POS + 1] {
-    let mut b = [0u16; NUM_POS + 1];
-    for p in 0..NUM_POS {
-        b[p + 1] = states.partition_point(|&(s, _)| (s as usize) / NUM_TAGS <= p) as u16;
+impl ScratchBuf for TlsState {
+    fn trim(&mut self, max_bytes: usize) {
+        release_if_huge(&mut self.chars, max_bytes);
+        release_if_huge(&mut self.prev, max_bytes);
+        release_if_huge(&mut self.path, max_bytes);
+        release_if_huge(&mut self.live, max_bytes);
+        release_if_huge(&mut self.next_live, max_bytes);
     }
-    b
+}
+
+/// Partition sorted `states` into `[B, M, E, S]` sub-ranges.
+///
+/// Relies on `build.rs` emitting each character's candidate states in ascending order.
+fn pos_bounds(states: &[(u8, f32)]) -> [u16; NUM_POS + 1] {
+    let mut bounds = [0u16; NUM_POS + 1];
+    for p in 0..NUM_POS {
+        bounds[p + 1] = states.partition_point(|&(s, _)| state_pos(s as usize) <= p) as u16;
+    }
+    bounds
 }
 
 thread_local! {
-    static TLS: RefCell<TlsState> = RefCell::new(TlsState::default());
+    static TLS: Cell<Option<Box<TlsState>>> = const { Cell::new(None) };
 }
 
 fn viterbi_posseg(data: &PossegData, sc: &mut TlsState, mut emit: impl FnMut((usize, usize, &'static str))) {
@@ -139,10 +163,11 @@ fn viterbi_posseg(data: &PossegData, sc: &mut TlsState, mut emit: impl FnMut((us
         for (&s, &em) in st.iter().zip(ems) {
             let si = s as usize;
             let trans_from = &data.trans_prob[si];
-            let (mut best_prob, mut best_prev) = (MIN_FLOAT, 0u8);
-            for &pp in &PREV_POS[si / NUM_TAGS] {
+            let mut best_prob = MIN_FLOAT;
+            let mut best_prev = 0u8;
+            for &pp in &PREV_POS[state_pos(si)] {
                 for &(ps, pv) in &sc.live[bounds[pp] as usize..bounds[pp + 1] as usize] {
-                    let tp = trans_from[(ps as usize) & (HALF_STATES - 1)];
+                    let tp = trans_from[half_state_index(ps as usize)];
                     if tp > MIN_FLOAT && pv + tp + em > best_prob {
                         best_prob = pv + tp + em;
                         best_prev = ps;
@@ -161,31 +186,40 @@ fn viterbi_posseg(data: &PossegData, sc: &mut TlsState, mut emit: impl FnMut((us
         bounds = pos_bounds(&sc.live);
     }
 
-    let Some(best_state) = sc.live[bounds[2] as usize..bounds[4] as usize]
+    // Valid final positions are `E` and `S` (`bounds[POS_E]..bounds[POS_S + 1]`).
+    // `.rev()` makes `max_by` (which keeps the last equal element) break ties
+    // toward the lower state index, matching strict `>` left-to-right scanning.
+    let Some(best_state) = sc.live[bounds[POS_E] as usize..bounds[POS_S + 1] as usize]
         .iter()
         .rev()
         .copied()
-        .filter(|&(_, sc)| sc > MIN_FLOAT)
+        .filter(|&(_, score)| score > MIN_FLOAT)
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(s, _)| s)
     else {
         return emit((sc.chars[0].0, str_end, "x"));
     };
+
     sc.path.resize(c_len, 0);
     sc.path[c_len - 1] = best_state;
     for t in (1..c_len).rev() {
         sc.path[t - 1] = sc.prev[t * NUM_STATES + sc.path[t] as usize];
     }
 
-    let (mut word_start, mut last_end) = (sc.chars[0].0, 0usize);
+    let mut word_start = sc.chars[0].0;
+    let mut last_end = 0usize;
     for t in 0..c_len {
         let s = sc.path[t] as usize;
         let byte_end = sc.chars.get(t + 1).map_or(str_end, |&(o, _)| o);
-        match s / NUM_TAGS {
-            0 => word_start = sc.chars[t].0,
-            2 | 3 => {
-                let start = if s / NUM_TAGS == 2 { word_start } else { sc.chars[t].0 };
-                emit((start, byte_end, data.tags[s % NUM_TAGS]));
+        match state_pos(s) {
+            POS_B => word_start = sc.chars[t].0,
+            POS_E | POS_S => {
+                let start = if state_pos(s) == POS_E {
+                    word_start
+                } else {
+                    sc.chars[t].0
+                };
+                emit((start, byte_end, data.tags[state_tag(s)]));
                 last_end = byte_end;
             }
             _ => {}
@@ -198,33 +232,28 @@ fn viterbi_posseg(data: &PossegData, sc: &mut TlsState, mut emit: impl FnMut((us
 
 pub(crate) fn guess_tag(word: &str) -> &'static str {
     let data = POSSEG.get_or_init(load_posseg_data);
-    TLS.with(|tls| {
-        let mut sc = tls.borrow_mut();
-        if word.len() <= 32
-            && let Some(&tag) = sc.cache.get(word)
-        {
-            return tag;
+    let mut sc = Pooled::take(&TLS);
+    if word.len() <= 32
+        && let Some(&tag) = sc.cache.get(word)
+    {
+        return tag;
+    }
+    sc.chars.clear();
+    sc.chars.extend(word.char_indices());
+    let mut best: Option<(usize, &'static str)> = None;
+    viterbi_posseg(data, &mut sc, |(s, e, tag)| {
+        if best.is_none_or(|(bl, _)| e - s >= bl) {
+            best = Some((e - s, tag));
         }
-        sc.chars.clear();
-        sc.chars.extend(word.char_indices());
-        let mut best: Option<(usize, &'static str)> = None;
-        viterbi_posseg(data, &mut sc, |(s, e, tag)| {
-            if best.is_none_or(|(bl, _)| e - s >= bl) {
-                best = Some((e - s, tag));
-            }
-        });
-        if sc.prev.capacity() > (4 << 20) {
-            sc.prev = Vec::new();
+    });
+    let tag = best.map_or("x", |(_, tag)| tag);
+    if word.len() <= 32 {
+        if sc.cache.len() >= 8192 {
+            sc.cache.clear();
         }
-        let tag = best.map_or("x", |(_, tag)| tag);
-        if word.len() <= 32 {
-            if sc.cache.len() >= 8192 {
-                sc.cache.clear();
-            }
-            sc.cache.insert(word.into(), tag);
-        }
-        tag
-    })
+        sc.cache.insert(word.into(), tag);
+    }
+    tag
 }
 
 #[cfg(test)]
@@ -233,7 +262,9 @@ mod tests {
     use expect_test::expect;
 
     fn cut_with_pos(s: &str) -> Vec<(&str, &'static str)> {
-        let (data, mut sc, mut out) = (POSSEG.get_or_init(load_posseg_data), TlsState::default(), Vec::new());
+        let data = POSSEG.get_or_init(load_posseg_data);
+        let mut sc = TlsState::default();
+        let mut out = Vec::new();
         sc.chars.extend(s.char_indices());
         viterbi_posseg(data, &mut sc, |(a, b, t)| out.push((&s[a..b], t)));
         out

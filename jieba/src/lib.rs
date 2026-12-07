@@ -23,7 +23,7 @@
 //! ```
 //!
 //! ```rust
-//! # #[cfg(feature = "tfidf")] {
+//! # #[cfg(all(feature = "default-dict", feature = "tfidf"))] {
 //! use jieba_rs::Jieba;
 //! use jieba_rs::{TfIdf, KeywordExtract};
 //!
@@ -42,7 +42,7 @@
 //! ```
 //!
 //! ```rust
-//! # #[cfg(feature = "textrank")] {
+//! # #[cfg(all(feature = "default-dict", feature = "textrank"))] {
 //! use jieba_rs::Jieba;
 //! use jieba_rs::{TextRank, KeywordExtract};
 //!
@@ -71,14 +71,11 @@
 //! jieba-rs = { version = "0.12", features = ["tfidf", "textrank"] }
 //! ```
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::BufRead;
 #[cfg(feature = "default-dict")]
 use std::mem::MaybeUninit;
-#[cfg(feature = "default-dict")]
-use std::sync::Arc;
 
 #[cfg(feature = "ts-rs")]
 pub use ts_rs;
@@ -99,16 +96,21 @@ pub use crate::keywords::tfidf::TfIdf;
 #[cfg(any(feature = "tfidf", feature = "textrank"))]
 pub use crate::keywords::{DEFAULT_STOP_WORDS, Keyword, KeywordExtract, KeywordExtractConfig};
 
+mod dict;
 mod errors;
 mod hmm;
 #[cfg(any(feature = "tfidf", feature = "textrank"))]
 mod keywords;
 mod posseg;
+#[cfg(feature = "default-dict")]
+mod posseg_format;
+mod scratch;
 mod simd;
 mod splitter;
 #[cfg(feature = "default-dict")]
 mod static_dict;
 mod trie;
+mod unicode;
 
 /// Benchmark support only, not part of the public API.
 #[doc(hidden)]
@@ -121,131 +123,21 @@ pub fn __bench_load_posseg_data() -> impl Sized {
 include_flate::flate!(static DEFAULT_DICT: str from "src/data/dict.txt" with zstd);
 
 #[cfg(feature = "default-dict")]
+use dict::StaticRouteScratch;
+pub(crate) use dict::TagHint;
+use dict::{Dict, DynamicDict, take_dyn_scratch};
+#[cfg(feature = "default-dict")]
 use splitter::BLOCK_STACK_CAP;
 use splitter::{BlockBuf, FastBlock, FastSplitter, MatchedBlock};
 #[cfg(feature = "default-dict")]
-use static_dict::{D2Slot, NO_TAG, RouteStep as StaticRouteStep, StaticDict, default_static_dict};
-use trie::CharTrie;
+use static_dict::{RouteStep as StaticRouteStep, StaticDict};
+use unicode::{char_count, is_skip_connector, utf8_char_len};
 
-/// Word/tag hint meaning "not looked up in the dictionary".
-pub(crate) const NO_MATCH: i32 = i32::MIN;
-
-/// How much of a per-thread scratch buffer is worth keeping between calls.
-pub(crate) const SCRATCH_BUDGET: usize = 4 << 20;
-
-/// Drop `buf` if it grew past `max_bytes`, so a thread that once handled a
-/// huge input does not pin that memory forever.
-#[inline(always)]
-pub(crate) fn release_if_huge<T>(buf: &mut Vec<T>, max_bytes: usize) {
-    if buf.capacity() * std::mem::size_of::<T>() > max_bytes {
-        *buf = Vec::new();
-    }
-}
-
-/// One step of the best segmentation of a block for the dynamic dictionary.
+/// Position of an emitted token inside its originating matched block.
 #[derive(Clone, Copy)]
-struct DynRouteEntry {
-    /// Log-probability of the rest of the block from this character.
-    prob: f64,
-    /// Index of the character after the chosen word.
-    end: usize,
-    /// The chosen word's dictionary id, `NO_MATCH` for a character not in the dictionary.
-    word_id: i32,
-}
-
-#[cfg(feature = "default-dict")]
-#[derive(Default)]
-struct StaticRouteHeap {
-    probs: Vec<MaybeUninit<f64>>,
-    steps: Vec<MaybeUninit<StaticRouteStep>>,
-}
-
-#[cfg(feature = "default-dict")]
-thread_local! {
-    static STATIC_ROUTE_HEAP: Cell<Option<Box<StaticRouteHeap>>> = const { Cell::new(None) };
-}
-
-#[cfg(feature = "default-dict")]
-struct StaticRouteScratch {
-    heap: Option<Box<StaticRouteHeap>>,
-}
-
-#[cfg(feature = "default-dict")]
-impl StaticRouteScratch {
-    #[inline(always)]
-    fn new() -> Self {
-        Self { heap: None }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn calc_route_heap<'r>(&'r mut self, sd: &StaticDict, chars: &[u16]) -> &'r [StaticRouteStep] {
-        let n = chars.len();
-        let heap = self.heap.get_or_insert_with(|| {
-            STATIC_ROUTE_HEAP
-                .try_with(Cell::take)
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-        });
-        if heap.probs.len() < n + 1 {
-            heap.probs.resize(n + 1, MaybeUninit::uninit());
-        }
-        if heap.steps.len() < n {
-            heap.steps.resize(n, MaybeUninit::uninit());
-        }
-        // SAFETY: `heap.probs.len() > n` and `heap.steps.len() >= n`.
-        unsafe { sd.calc_route_u16_slice(chars, &mut heap.probs[..=n], &mut heap.steps[..n]) }
-    }
-}
-
-#[cfg(feature = "default-dict")]
-impl Drop for StaticRouteScratch {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if let Some(mut heap) = self.heap.take() {
-            release_if_huge(&mut heap.probs, SCRATCH_BUDGET);
-            release_if_huge(&mut heap.steps, SCRATCH_BUDGET);
-            let _ = STATIC_ROUTE_HEAP.try_with(|cell| cell.set(Some(heap)));
-        }
-    }
-}
-
-#[derive(Default)]
-struct DynScratch {
-    route: Vec<DynRouteEntry>,
-    chars: Vec<(u32, char)>,
-}
-
-thread_local! {
-    static DYN_SCRATCH: Cell<Option<Box<DynScratch>>> = const { Cell::new(None) };
-}
-
-struct DynScratchGuard(Option<Box<DynScratch>>);
-
-impl DynScratchGuard {
-    #[inline(always)]
-    fn acquire() -> Self {
-        Self(Some(
-            DYN_SCRATCH.try_with(Cell::take).ok().flatten().unwrap_or_default(),
-        ))
-    }
-
-    #[inline(always)]
-    fn get_mut(&mut self) -> &mut DynScratch {
-        self.0.as_deref_mut().unwrap()
-    }
-}
-
-impl Drop for DynScratchGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if let Some(mut scratch) = self.0.take() {
-            release_if_huge(&mut scratch.route, SCRATCH_BUDGET);
-            release_if_huge(&mut scratch.chars, SCRATCH_BUDGET);
-            let _ = DYN_SCRATCH.try_with(|cell| cell.set(Some(scratch)));
-        }
-    }
+pub(crate) struct MatchedPos<'a, 'b> {
+    pub(crate) block: &'b MatchedBlock<'a, 'b>,
+    pub(crate) char_idx: usize,
 }
 
 /// Initial capacity for a result vector over `sentence`: generous for a
@@ -256,46 +148,6 @@ impl Drop for DynScratchGuard {
 fn output_capacity(sentence: &str) -> usize {
     const MAX_INITIAL_CAPACITY: usize = 1 << 12;
     (sentence.len() / 2).min(MAX_INITIAL_CAPACITY)
-}
-
-#[inline(always)]
-fn utf8_char_len(b: u8) -> usize {
-    match b {
-        0x00..0x80 => 1,
-        0x80..0xE0 => 2,
-        0xE0..0xF0 => 3,
-        _ => 4,
-    }
-}
-
-#[inline]
-pub(crate) fn is_cjk_ext_non_bmp(cp: u32) -> bool {
-    matches!(cp, 0x20000..=0x2A6DF | 0x2A700..=0x2EBEF | 0x2F800..=0x2FA1F)
-}
-
-/// The main CJK Unified Ideographs block, tested on its own before the
-/// extensions: nearly every character of ordinary text falls in it, and a
-/// single range check is much cheaper than the vectorised multi-range test
-/// the compiler otherwise emits.
-#[cfg(any(feature = "default-dict", feature = "tfidf", feature = "textrank"))]
-#[inline(always)]
-pub(crate) fn is_cjk_main(c: char) -> bool {
-    matches!(c, '\u{4E00}'..='\u{9FFF}')
-}
-
-#[cfg(feature = "default-dict")]
-#[inline]
-fn is_cjk(c: char) -> bool {
-    is_cjk_main(c) || matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}') || is_cjk_ext_non_bmp(c as u32)
-}
-
-#[inline]
-pub(crate) fn char_count(s: &str) -> usize {
-    if s.len() >= 16 {
-        bytecount::num_chars(s.as_bytes())
-    } else {
-        s.as_bytes().iter().filter(|&&b| (b as i8) >= -0x40).count()
-    }
 }
 
 /// Tokenize mode.
@@ -344,174 +196,6 @@ pub struct Tag<'a> {
     pub byte_end: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Record {
-    freq: usize,
-    /// Index into `DynamicDict::tags`.
-    tag: u32,
-}
-
-#[derive(Clone)]
-struct DynamicDict {
-    records: Vec<Record>,
-    log_freqs: Vec<f64>,
-    tags: Vec<Box<str>>,
-    tag_ids: FxHashMap<Box<str>, u32>,
-    trie: CharTrie,
-    total: usize,
-    log_total: f64,
-}
-
-impl DynamicDict {
-    fn empty() -> Self {
-        Self {
-            records: Vec::new(),
-            log_freqs: Vec::new(),
-            tags: Vec::new(),
-            tag_ids: FxHashMap::default(),
-            trie: CharTrie::new(),
-            total: 0,
-            log_total: 0.0f64.ln(),
-        }
-    }
-
-    #[inline]
-    fn set_freq(&mut self, word_id: usize, freq: usize) {
-        self.records[word_id].freq = freq;
-        self.log_freqs[word_id] = (freq as f64).ln();
-    }
-
-    #[inline]
-    fn intern_tag(&mut self, tag: &str) -> u32 {
-        if let Some(&id) = self.tag_ids.get(tag) {
-            return id;
-        }
-        let id = self.tags.len() as u32;
-        self.tags.push(tag.into());
-        self.tag_ids.insert(tag.into(), id);
-        id
-    }
-
-    #[inline]
-    fn push_record(&mut self, word: &str, freq: usize, tag: &str) {
-        let word_id = self.records.len() as i32;
-        let tag = self.intern_tag(tag);
-        self.records.push(Record { freq, tag });
-        self.log_freqs.push((freq as f64).ln());
-        self.trie.insert(word, word_id);
-    }
-
-    #[inline]
-    fn load_entry(&mut self, word: &str, freq: usize, tag: &str, check_duplicates: bool) {
-        if check_duplicates {
-            match self.trie.get(word) {
-                Some(word_id) => self.set_freq(word_id as usize, freq),
-                None => self.push_record(word, freq, tag),
-            }
-        } else {
-            self.push_record(word, freq, tag);
-        }
-    }
-
-    #[inline(always)]
-    fn load_line(&mut self, line: &str, line_no: usize) -> Result<(), Error> {
-        let mut iter = line.split_whitespace();
-        if let Some(word) = iter.next() {
-            let freq = iter.next().map_or(Ok(0), |x| {
-                x.parse().map_err(|e| {
-                    Error::InvalidDictEntry(format!(
-                        "line {line_no} `{line}` frequency {x} is not a valid integer: {e}"
-                    ))
-                })
-            })?;
-            self.load_entry(word, freq, iter.next().unwrap_or(""), true);
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn update_log_total(&mut self) {
-        self.log_total = (self.total as f64).ln();
-    }
-
-    fn finish_load(&mut self) {
-        self.total = self.records.iter().map(|n| n.freq).sum();
-        self.update_log_total();
-    }
-
-    #[cfg(feature = "default-dict")]
-    fn load_default_dict(&mut self) {
-        let dict: &str = &DEFAULT_DICT;
-        let check_duplicates = !self.records.is_empty();
-        let lines = bytecount::count(dict.as_bytes(), b'\n') + 1;
-        let extra = lines.saturating_sub(self.records.len());
-        if extra > 0 {
-            self.records.reserve(extra);
-            self.log_freqs.reserve(extra);
-            self.trie.reserve(extra);
-        }
-        for line in dict.lines() {
-            let mut iter = line.split_ascii_whitespace();
-            let Some(word) = iter.next() else { continue };
-            let freq = iter
-                .next()
-                .map_or(0, |x| x.parse::<usize>().expect("invalid frequency in default dict"));
-            let tag = iter.next().unwrap_or("");
-            self.load_entry(word, freq, tag, check_duplicates);
-        }
-        self.finish_load();
-    }
-
-    fn calc(&self, chars: &[(u32, char)], route: &mut Vec<DynRouteEntry>) {
-        let n = chars.len();
-        let end_entry = |end| DynRouteEntry {
-            prob: 0.0,
-            end,
-            word_id: NO_MATCH,
-        };
-        if n + 1 > route.len() {
-            route.resize(n + 1, end_entry(0));
-        }
-        route[n] = end_entry(n);
-
-        let logtotal = self.log_total;
-        let log1 = 0.0f64 - logtotal;
-        for idx in (0..n).rev() {
-            if let Some(ahead) = idx.checked_sub(trie::LOOKAHEAD) {
-                self.trie.prefetch_second_step(chars, ahead);
-            }
-            let mut best: Option<DynRouteEntry> = None;
-            self.trie.for_each_prefix_at(chars, idx, |end, word_id| {
-                let log_freq = self.log_freqs[word_id as usize];
-                // A word of frequency 0 is not a candidate, as in Python
-                // jieba, where `del_word` sets that frequency. Its ln(0) of
-                // -inf would otherwise be the only choice where no other word
-                // starts, and every route through it would tie at -inf, which
-                // the longest word wins.
-                if log_freq == f64::NEG_INFINITY {
-                    return;
-                }
-                let prob = log_freq - logtotal + route[end].prob;
-                if best.is_none_or(|b| prob > b.prob || (prob == b.prob && end > b.end)) {
-                    best = Some(DynRouteEntry { prob, end, word_id });
-                }
-            });
-            route[idx] = best.unwrap_or(DynRouteEntry {
-                prob: log1 + route[idx + 1].prob,
-                end: idx + 1,
-                word_id: NO_MATCH,
-            });
-        }
-    }
-}
-
-#[derive(Clone)]
-enum Dict {
-    #[cfg(feature = "default-dict")]
-    Static(Arc<StaticDict>),
-    Dynamic(Box<DynamicDict>),
-}
-
 /// Jieba Chinese word segmenter.
 #[derive(Clone)]
 pub struct Jieba {
@@ -521,11 +205,7 @@ pub struct Jieba {
 
 impl fmt::Debug for Jieba {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (records_len, total) = match &self.dict {
-            #[cfg(feature = "default-dict")]
-            Dict::Static(s) => (s.records_len, s.total),
-            Dict::Dynamic(d) => (d.records.len(), d.total),
-        };
+        let (records_len, total) = self.dict.stats();
         f.debug_struct("Jieba")
             .field("records_len", &records_len)
             .field("total_freq", &total)
@@ -579,7 +259,7 @@ fn emit_unmatched<'a>(block: &'a str, base: usize, char_offset: &mut usize, mut 
 }
 
 #[inline(always)]
-fn walk_blocks<'a, E: FnMut(Token<'a>, i32, Option<(&MatchedBlock<'a, '_>, usize)>)>(
+fn walk_blocks<'a, E: FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>)>(
     sentence: &'a str,
     emit: &mut E,
     mut on_matched: impl FnMut(&MatchedBlock<'a, '_>, usize, &mut usize, &mut E),
@@ -592,7 +272,7 @@ fn walk_blocks<'a, E: FnMut(Token<'a>, i32, Option<(&MatchedBlock<'a, '_>, usize
         match fb {
             FastBlock::Matched(b) => on_matched(&b, base, &mut char_offset, emit),
             FastBlock::Unmatched(block) => {
-                emit_unmatched(block, base, &mut char_offset, |t| emit(t, NO_MATCH, None));
+                emit_unmatched(block, base, &mut char_offset, |t| emit(t, TagHint::NONE, None));
             }
         }
     }
@@ -602,7 +282,7 @@ impl Jieba {
     /// Create a new instance with an empty dictionary.
     pub fn empty() -> Self {
         Jieba {
-            dict: Dict::Dynamic(Box::new(DynamicDict::empty())),
+            dict: Dict::empty(),
             hmm_model: None,
         }
     }
@@ -611,7 +291,7 @@ impl Jieba {
     #[cfg(feature = "default-dict")]
     pub fn new() -> Self {
         Jieba {
-            dict: Dict::Static(Arc::clone(default_static_dict())),
+            dict: Dict::default_static(),
             hmm_model: None,
         }
     }
@@ -621,20 +301,6 @@ impl Jieba {
         let mut instance = Self::empty();
         instance.load_dict(dict)?;
         Ok(instance)
-    }
-
-    fn dynamic_mut(&mut self) -> &mut DynamicDict {
-        #[cfg(feature = "default-dict")]
-        if matches!(self.dict, Dict::Static(_)) {
-            let mut d = Box::new(DynamicDict::empty());
-            d.load_default_dict();
-            self.dict = Dict::Dynamic(d);
-        }
-        match &mut self.dict {
-            Dict::Dynamic(d) => d,
-            #[cfg(feature = "default-dict")]
-            Dict::Static(_) => unreachable!(),
-        }
     }
 
     /// Load the embedded default dictionary (`default-dict` feature).
@@ -647,15 +313,7 @@ impl Jieba {
     /// ```
     #[cfg(feature = "default-dict")]
     pub fn load_default_dict(&mut self) {
-        match &self.dict {
-            Dict::Static(_) => return,
-            Dict::Dynamic(d) if d.records.is_empty() => {
-                self.dict = Dict::Static(Arc::clone(default_static_dict()));
-                return;
-            }
-            _ => {}
-        }
-        self.dynamic_mut().load_default_dict();
+        self.dict.load_default_dict();
     }
 
     /// Set a custom HMM model for out-of-vocabulary segmentation.
@@ -683,7 +341,7 @@ impl Jieba {
     /// # }
     /// ```
     pub fn clear(&mut self) {
-        self.dict = Dict::Dynamic(Box::new(DynamicDict::empty()));
+        self.dict.clear();
     }
 
     /// Add `word` to the dictionary (using `suggest_freq` if `freq` is `None`), returning its frequency.
@@ -692,63 +350,27 @@ impl Jieba {
             return 0;
         }
         let freq = freq.unwrap_or_else(|| self.suggest_freq(word));
-        let tag = tag.unwrap_or("");
-        let d = self.dynamic_mut();
-        match d.trie.get(word) {
-            Some(word_id) => {
-                let old_freq = d.records[word_id as usize].freq;
-                d.set_freq(word_id as usize, freq);
-                d.total = d.total + freq - old_freq;
-            }
-            None => {
-                d.push_record(word, freq, tag);
-                d.total += freq;
-            }
-        }
-        d.update_log_total();
+        self.dict.add_word(word, freq, tag.unwrap_or(""));
         freq
     }
 
     /// Return whether `word` exists in the dictionary.
     pub fn has_word(&self, word: &str) -> bool {
-        match &self.dict {
-            #[cfg(feature = "default-dict")]
-            Dict::Static(s) => s.get_str(word).is_some(),
-            Dict::Dynamic(d) => d.trie.get(word).is_some(),
-        }
+        self.dict.has_word(word)
     }
 
     /// Merge dictionary entries from `dict` into the current dictionary.
     pub fn load_dict<R: BufRead>(&mut self, dict: &mut R) -> Result<(), Error> {
-        let d = self.dynamic_mut();
-        let mut buf = String::new();
-        let mut line_no = 0;
-        while dict.read_line(&mut buf)? > 0 {
-            line_no += 1;
-            d.load_line(&buf, line_no)?;
-            buf.clear();
-        }
-        d.finish_load();
-        Ok(())
+        self.dict.load_dict(dict)
     }
 
     fn get_word_freq(&self, word: &str, default: usize) -> usize {
-        match &self.dict {
-            #[cfg(feature = "default-dict")]
-            Dict::Static(s) => s
-                .get_str(word)
-                .map_or(default, |(lp, _)| (lp + s.log_total).exp().round() as usize),
-            Dict::Dynamic(d) => d.trie.get(word).map_or(default, |id| d.records[id as usize].freq),
-        }
+        self.dict.word_freq(word, default)
     }
 
     /// Suggest a word frequency to force `segment` to be joined or split.
     pub fn suggest_freq(&self, segment: &str) -> usize {
-        let logtotal = match &self.dict {
-            #[cfg(feature = "default-dict")]
-            Dict::Static(s) => s.log_total,
-            Dict::Dynamic(d) => d.log_total,
-        };
+        let logtotal = self.dict.log_total();
         let logfreq = self
             .cut(segment, false)
             .iter()
@@ -769,11 +391,11 @@ impl Jieba {
         b: &MatchedBlock<'a, '_>,
         x: usize,
         y: usize,
-        words: &mut impl FnMut(&'a str, i32, usize, usize),
+        words: &mut impl FnMut(&'a str, TagHint, usize, usize),
     ) {
         let mut pos = x;
         let mut sink = |w: &'a str, count: usize| {
-            words(w, NO_MATCH, count, pos);
+            words(w, TagHint::NONE, count, pos);
             pos += count;
         };
         match &self.hmm_model {
@@ -782,14 +404,22 @@ impl Jieba {
         }
     }
 
+    /// Walk DP route steps across a matched block and emit tokens.
+    ///
+    /// Consecutive 1-character steps are buffered in `left..x`:
+    /// - When `HMM == false`, only ASCII alphanumerics are buffered so runs like
+    ///   `abc123` stay merged into one token.
+    /// - When `HMM == true`, all 1-character steps are buffered; a multi-char run
+    ///   is delegated to HMM unless the whole run is already in the dictionary
+    ///   (in which case each character is emitted individually, matching Python jieba).
     #[inline(always)]
     fn emit_steps<'a, const HMM: bool>(
         &self,
         b: &MatchedBlock<'a, '_>,
         byte_at: impl Fn(usize) -> usize,
-        step_at: impl Fn(usize) -> (usize, i32),
+        step_at: impl Fn(usize) -> (usize, TagHint),
         in_dict: impl Fn(usize, usize) -> bool,
-        sink: &mut impl FnMut(&'a str, i32, usize, usize),
+        sink: &mut impl FnMut(&'a str, TagHint, usize, usize),
     ) {
         let n = b.chars.len();
         let slice = |x, y| {
@@ -805,7 +435,8 @@ impl Jieba {
             }
             return;
         }
-        let (mut x, mut left) = (0, None);
+        let mut x = 0;
+        let mut left = None;
         while x < n {
             let (len, hint) = step_at(x);
             if len == 1
@@ -823,11 +454,14 @@ impl Jieba {
             }
             if let Some(s) = left.take() {
                 if !HMM || x - s == 1 {
-                    sink(slice(s, x), if x - s == 1 { step_at(s).1 } else { NO_MATCH }, x - s, s);
+                    let buffered_hint = if x - s == 1 { step_at(s).1 } else { TagHint::NONE };
+                    sink(slice(s, x), buffered_hint, x - s, s);
                 } else if !in_dict(s, x) {
                     self.hmm_cut(b, s, x, sink);
                 } else {
-                    (s..x).for_each(|p| sink(slice(p, p + 1), step_at(p).1, 1, p));
+                    for p in s..x {
+                        sink(slice(p, p + 1), step_at(p).1, 1, p);
+                    }
                 }
                 if x == n {
                     break;
@@ -844,7 +478,7 @@ impl Jieba {
         &self,
         sd: &StaticDict,
         sentence: &'a str,
-        emit: &mut impl FnMut(Token<'a>, i32, Option<(&MatchedBlock<'a, '_>, usize)>),
+        emit: &mut impl FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>),
     ) {
         let mut stack_probs = [MaybeUninit::<f64>::uninit(); BLOCK_STACK_CAP + 1];
         let mut stack_steps = [MaybeUninit::<StaticRouteStep>::uninit(); BLOCK_STACK_CAP];
@@ -860,12 +494,15 @@ impl Jieba {
             let step_at = |x: usize| {
                 // SAFETY: `x < n == steps.len()`.
                 let s = unsafe { *steps.get_unchecked(x) };
-                let t = s.tag_id();
-                (s.len(), if t == NO_TAG { NO_MATCH } else { t as i32 })
+                (s.len(), TagHint::from_static_tag(s.tag_id()))
             };
             let in_dict = |x, y| sd.get_u16_iter(b.chars[x..y].iter().copied()).is_some();
-            let mut sink = |w: &'a str, hint: i32, c: usize, start: usize| {
-                emit(Self::make_token(w, base, char_offset, c), hint, Some((b, start)));
+            let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
+                emit(
+                    Self::make_token(w, base, char_offset, c),
+                    hint,
+                    Some(MatchedPos { block: b, char_idx }),
+                );
             };
             if b.offsets.is_empty() {
                 self.emit_steps::<HMM>(b, |k| k * 3, step_at, in_dict, &mut sink);
@@ -883,19 +520,22 @@ impl Jieba {
         dd: &DynamicDict,
         sentence: &'a str,
         hmm: bool,
-        mut emit: impl FnMut(Token<'a>, i32, Option<(&MatchedBlock<'a, '_>, usize)>),
+        mut emit: impl FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>),
     ) {
-        let mut guard = DynScratchGuard::acquire();
-        let scratch = guard.get_mut();
+        let mut scratch = take_dyn_scratch();
         walk_blocks(sentence, &mut emit, |b, base, char_offset, emit| {
             scratch.chars.clear();
             scratch.chars.extend(b.text.char_indices().map(|(o, c)| (o as u32, c)));
-            dd.calc(&scratch.chars, &mut scratch.route);
-            let route = &scratch.route;
-            let step_at = |x: usize| (route[x].end - x, route[x].word_id);
+            let dict::DynScratch { chars, route } = &mut *scratch;
+            dd.calc(chars, route);
+            let step_at = |x: usize| (route[x].end - x, route[x].hint);
             let in_dict = |x, y| dd.trie.get(b.slice(x, y)).is_some();
-            let mut sink = |w: &'a str, hint: i32, c: usize, start: usize| {
-                emit(Self::make_token(w, base, char_offset, c), hint, Some((b, start)));
+            let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
+                emit(
+                    Self::make_token(w, base, char_offset, c),
+                    hint,
+                    Some(MatchedPos { block: b, char_idx }),
+                );
             };
             if hmm {
                 self.emit_steps::<true>(b, |k| b.byte_at(k), step_at, in_dict, &mut sink);
@@ -910,20 +550,24 @@ impl Jieba {
         &self,
         sentence: &'a str,
         hmm: bool,
-        mut emit: impl FnMut(Token<'a>, i32, Option<(&MatchedBlock<'a, '_>, usize)>),
+        mut emit: impl FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>),
     ) {
         match &self.dict {
             #[cfg(feature = "default-dict")]
             Dict::Static(sd) if hmm => self.cut_static_loop::<true>(sd, sentence, &mut emit),
             #[cfg(feature = "default-dict")]
             Dict::Static(sd) => self.cut_static_loop::<false>(sd, sentence, &mut emit),
-            Dict::Dynamic(dd) if dd.records.is_empty() && hmm => {
+            Dict::Dynamic(dd) if dd.is_empty() && hmm => {
                 walk_blocks(sentence, &mut emit, |b, base, char_offset, emit| {
-                    let mut sink = |w: &'a str, hint: i32, c: usize, start: usize| {
-                        emit(Self::make_token(w, base, char_offset, c), hint, Some((b, start)));
+                    let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
+                        emit(
+                            Self::make_token(w, base, char_offset, c),
+                            hint,
+                            Some(MatchedPos { block: b, char_idx }),
+                        );
                     };
                     if b.chars.len() == 1 {
-                        sink(b.text, NO_MATCH, 1, 0);
+                        sink(b.text, TagHint::NONE, 1, 0);
                     } else {
                         self.hmm_cut(b, 0, b.chars.len(), &mut sink);
                     }
@@ -939,22 +583,6 @@ impl Jieba {
         let mut tokens = Vec::with_capacity(output_capacity(sentence));
         self.cut_each(sentence, hmm, |token, _, _| tokens.push(token));
         tokens
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn cut_all_dyn_block(
-        dd: &DynamicDict,
-        b: &MatchedBlock<'_, '_>,
-        push: &mut impl FnMut(usize, usize, usize, usize),
-    ) {
-        let mut guard = DynScratchGuard::acquire();
-        let chars = &mut guard.get_mut().chars;
-        chars.clear();
-        chars.extend(b.text.char_indices().map(|(o, c)| (o as u32, c)));
-        dd.trie.for_each_prefix_at_every_char(chars, |i, e, _| {
-            push(i, e, b.byte_at(i), b.byte_at(e));
-        });
     }
 
     /// Cut `sentence`, returning all possible dictionary words.
@@ -981,17 +609,7 @@ impl Jieba {
                             block_byte_start + r0,
                         ));
                     };
-                    match &self.dict {
-                        #[cfg(feature = "default-dict")]
-                        Dict::Static(sd) if b.offsets.is_empty() => {
-                            sd.for_each_prefix_u16(b.chars, |i, e| push(i, e, i * 3, e * 3))
-                        }
-                        #[cfg(feature = "default-dict")]
-                        Dict::Static(sd) => sd.for_each_prefix_u16(b.chars, |i, e| {
-                            push(i, e, b.offsets[i] as usize, b.offsets[e] as usize)
-                        }),
-                        Dict::Dynamic(dd) => Self::cut_all_dyn_block(dd, &b, &mut push),
-                    }
+                    self.dict.for_each_prefix_in_block(&b, &mut push);
                 }
                 FastBlock::Unmatched(block) => {
                     let bytes = block.as_bytes();
@@ -1029,8 +647,9 @@ impl Jieba {
     }
 
     #[inline(never)]
-    fn emit_search_token<'a>(&self, token: Token<'a>, b: &MatchedBlock<'a, '_>, x: usize, out: &mut Vec<Token<'a>>) {
-        if b.has_ascii && token.word.as_bytes().iter().any(|&c| hmm::is_skip_connector(c)) {
+    fn emit_search_token<'a>(&self, token: Token<'a>, pos: MatchedPos<'a, '_>, out: &mut Vec<Token<'a>>) {
+        let MatchedPos { block: b, char_idx: x } = pos;
+        if b.has_ascii && token.word.as_bytes().iter().any(|&c| is_skip_connector(c)) {
             let mut off = 0;
             for part in token.word.split(['.', '_', '-']) {
                 if part.len() >= 2 && part.bytes().any(|c| c.is_ascii_alphabetic()) {
@@ -1050,50 +669,7 @@ impl Jieba {
             let bs = token.byte_start + (gram.as_ptr() as usize - token.word.as_ptr() as usize);
             out.push(tok(gram, token.start + i, token.start + i + len, bs));
         };
-
-        match &self.dict {
-            #[cfg(feature = "default-dict")]
-            Dict::Static(sd) => {
-                let (sub, mut d2_cache) = (&b.chars[x..x + n], [None::<D2Slot>; 16]);
-                for i in 0..n - 1 {
-                    let v2 = sd.lookup_d2(sub[i], sub[i + 1]);
-                    if i < 16 {
-                        d2_cache[i] = v2;
-                    }
-                    if v2.is_some_and(D2Slot::is_word) {
-                        push_gram(i, 2);
-                    }
-                }
-                if n > 3 {
-                    for i in 0..n - 2 {
-                        let v2 = d2_cache
-                            .get(i)
-                            .copied()
-                            .unwrap_or_else(|| sd.lookup_d2(sub[i], sub[i + 1]));
-                        if let Some(v) = v2
-                            && v.d2_node() != 0
-                            && v.filter_matches(sub[i + 2])
-                        {
-                            // SAFETY: non-zero `v.d2_node()` came from `sd`.
-                            let found = unsafe { sd.lookup_d3(v.d2_node(), sub[i + 2]) };
-                            if found.is_some_and(static_dict::D3Val::is_word) {
-                                push_gram(i, 3);
-                            }
-                        }
-                    }
-                }
-            }
-            Dict::Dynamic(dd) if !dd.records.is_empty() => {
-                for len in [2, 3] {
-                    for i in 0..if n > len { n + 1 - len } else { 0 } {
-                        if dd.trie.get(b.slice(x + i, x + i + len)).is_some() {
-                            push_gram(i, len);
-                        }
-                    }
-                }
-            }
-            Dict::Dynamic(_) => {}
-        }
+        self.dict.for_each_search_subgram(b, x, n, &mut push_gram);
         out.push(token);
     }
 
@@ -1101,11 +677,11 @@ impl Jieba {
     #[inline]
     pub fn cut_for_search<'a>(&self, sentence: &'a str, hmm: bool) -> Vec<Token<'a>> {
         let mut out = Vec::with_capacity(output_capacity(sentence));
-        self.cut_each(sentence, hmm, |token, _, block| {
-            if let Some((b, x)) = block
-                && (b.has_ascii || token.end - token.start > 2)
+        self.cut_each(sentence, hmm, |token, _, matched| {
+            if let Some(pos) = matched
+                && (pos.block.has_ascii || token.end - token.start > 2)
             {
-                self.emit_search_token(token, b, x, &mut out);
+                self.emit_search_token(token, pos, &mut out);
                 return;
             }
             out.push(token);
@@ -1125,10 +701,10 @@ impl Jieba {
     /// Segment and POS-tag `sentence`.
     pub fn tag<'a>(&'a self, sentence: &'a str, hmm: bool) -> Vec<Tag<'a>> {
         let mut tags = Vec::with_capacity(output_capacity(sentence));
-        self.cut_each(sentence, hmm, |t, hint, block| {
+        self.cut_each(sentence, hmm, |t, hint, matched| {
             tags.push(Tag {
                 word: t.word,
-                tag: self.resolve_tag(t.word, hint, block.is_none()),
+                tag: self.resolve_tag(t.word, hint, matched.is_none()),
                 start: t.start,
                 end: t.end,
                 byte_start: t.byte_start,
@@ -1139,32 +715,8 @@ impl Jieba {
     }
 
     #[inline(always)]
-    pub(crate) fn resolve_tag<'a>(
-        &'a self,
-        word: &str,
-        hint: i32,
-        #[cfg_attr(not(feature = "default-dict"), allow(unused_variables))] is_unmatched: bool,
-    ) -> &'a str {
-        match &self.dict {
-            #[cfg(feature = "default-dict")]
-            Dict::Static(sd) => {
-                if hint != NO_MATCH {
-                    &sd.tags[hint as usize]
-                } else if is_unmatched {
-                    "x"
-                } else {
-                    sd.get_str(word)
-                        .map_or_else(|| self.guess_tag(word), |(_, tid)| &sd.tags[tid as usize])
-                }
-            }
-            Dict::Dynamic(dd) => (hint != NO_MATCH)
-                .then_some(hint)
-                .or_else(|| dd.trie.get(word))
-                .map_or_else(
-                    || self.guess_tag(word),
-                    |i| &dd.tags[dd.records[i as usize].tag as usize],
-                ),
-        }
+    pub(crate) fn resolve_tag<'a>(&'a self, word: &str, hint: TagHint, is_unmatched: bool) -> &'a str {
+        self.dict.resolve_tag(word, hint, is_unmatched, |w| self.guess_tag(w))
     }
 
     fn guess_tag(&self, word: &str) -> &'static str {
@@ -1180,7 +732,7 @@ impl Jieba {
             return if eng == digits { "m" } else { "eng" };
         }
         #[cfg(feature = "default-dict")]
-        if !word.is_ascii() && word.chars().any(is_cjk) {
+        if !word.is_ascii() && word.chars().any(unicode::is_cjk) {
             return posseg::guess_tag(word);
         }
         "x"

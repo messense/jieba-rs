@@ -3,7 +3,9 @@
 use std::cell::Cell;
 use std::mem::MaybeUninit;
 
-use crate::{SCRATCH_BUDGET, release_if_huge, simd};
+use crate::scratch::{Pooled, ScratchBuf, assume_init_slice, release_if_huge};
+use crate::simd;
+use crate::unicode::{is_ascii_han, is_cjk_bmp_utf8, is_cjk_ext_non_bmp, is_cjk_main_utf8};
 
 pub(crate) const BLOCK_STACK_CAP: usize = 96;
 pub(crate) const NON_BMP_CHAR: u16 = 0xD800;
@@ -14,32 +16,21 @@ struct BlockHeap {
     offsets: Vec<u32>,
 }
 
+impl ScratchBuf for BlockHeap {
+    fn trim(&mut self, max_bytes: usize) {
+        release_if_huge(&mut self.chars, max_bytes);
+        release_if_huge(&mut self.offsets, max_bytes);
+    }
+}
+
 thread_local! {
     static BLOCK_HEAP: Cell<Option<Box<BlockHeap>>> = const { Cell::new(None) };
-}
-
-#[cold]
-#[inline(never)]
-fn take_block_heap() -> Box<BlockHeap> {
-    BLOCK_HEAP.try_with(Cell::take).ok().flatten().unwrap_or_default()
-}
-
-#[cold]
-#[inline(never)]
-fn return_block_heap(mut heap: Box<BlockHeap>) {
-    release_if_huge(&mut heap.chars, SCRATCH_BUDGET);
-    release_if_huge(&mut heap.offsets, SCRATCH_BUDGET);
-    let _ = BLOCK_HEAP.try_with(|cell| cell.set(Some(heap)));
-}
-
-#[inline(always)]
-fn is_ascii_han(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'#' | b'&' | b'.' | b'_' | b'%' | b'-')
 }
 
 pub(crate) struct MatchedBlock<'t, 'b> {
     pub(crate) text: &'t str,
     pub(crate) chars: &'b [u16],
+    /// Empty when every char in `text` is a 3-byte UTF-8 CJK character (`byte_at(i) == i * 3`).
     pub(crate) offsets: &'b [u32],
     pub(crate) has_ascii: bool,
 }
@@ -70,7 +61,7 @@ pub(crate) enum FastBlock<'t, 'b> {
 pub(crate) struct BlockBuf {
     stack_chars: [MaybeUninit<u16>; BLOCK_STACK_CAP],
     stack_offsets: [MaybeUninit<u32>; BLOCK_STACK_CAP + 1],
-    heap: Option<Box<BlockHeap>>,
+    heap: Option<Pooled<BlockHeap>>,
 }
 
 impl BlockBuf {
@@ -80,15 +71,6 @@ impl BlockBuf {
             stack_chars: [MaybeUninit::uninit(); BLOCK_STACK_CAP],
             stack_offsets: [MaybeUninit::uninit(); BLOCK_STACK_CAP + 1],
             heap: None,
-        }
-    }
-}
-
-impl Drop for BlockBuf {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if let Some(heap) = self.heap.take() {
-            return_block_heap(heap);
         }
     }
 }
@@ -110,23 +92,17 @@ unsafe fn classify_u16<const INCLUDE_ASCII: bool>(bytes: &[u8], pos: usize) -> (
         }
         if b0 < 0xF0 {
             let b1 = *bytes.get_unchecked(pos + 1);
-            let m = matches!(b0, 0xE5..=0xE9)
-                || (b0 == 0xE4 && (b1 >= 0xB8 || b1 <= 0xB6))
-                || (b0 == 0xE3 && b1 >= 0x90)
-                || (b0 == 0xEF && (0xA4..=0xAB).contains(&b1));
+            let matched = is_cjk_bmp_utf8(b0, b1);
             let cp = (((b0 & 0x0F) as u16) << 12)
                 | (((b1 & 0x3F) as u16) << 6)
                 | ((*bytes.get_unchecked(pos + 2) & 0x3F) as u16);
-            return (m, cp, 3);
+            return (matched, cp, 3);
         }
-        let m = b0 == 0xF0
-            && crate::is_cjk_ext_non_bmp(
-                (((b0 & 0x07) as u32) << 18)
-                    | (((*bytes.get_unchecked(pos + 1) & 0x3F) as u32) << 12)
-                    | (((*bytes.get_unchecked(pos + 2) & 0x3F) as u32) << 6)
-                    | ((*bytes.get_unchecked(pos + 3) & 0x3F) as u32),
-            );
-        (m, NON_BMP_CHAR, 4)
+        let cp = (((b0 & 0x07) as u32) << 18)
+            | (((*bytes.get_unchecked(pos + 1) & 0x3F) as u32) << 12)
+            | (((*bytes.get_unchecked(pos + 2) & 0x3F) as u32) << 6)
+            | ((*bytes.get_unchecked(pos + 3) & 0x3F) as u32);
+        (b0 == 0xF0 && is_cjk_ext_non_bmp(cp), NON_BMP_CHAR, 4)
     }
 }
 
@@ -140,8 +116,9 @@ unsafe fn decode_cjk_main_scalar(bytes: &[u8], mut pos: usize, max_end: usize, d
     let mut written = 0usize;
     while pos + 3 <= max_end {
         // SAFETY: `pos + 3 <= max_end <= bytes.len()`.
-        let (b0, b1) = unsafe { (*bytes.get_unchecked(pos), *bytes.get_unchecked(pos + 1)) };
-        if (0xE5..=0xE9).contains(&b0) || (b0 == 0xE4 && b1 >= 0xB8) {
+        let b0 = unsafe { *bytes.get_unchecked(pos) };
+        let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+        if is_cjk_main_utf8(b0, b1) {
             // SAFETY: `pos + 2 < max_end` and `dst.add(written)` is within caller-guaranteed capacity.
             unsafe {
                 let b2 = *bytes.get_unchecked(pos + 2);
@@ -169,7 +146,9 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
 
     #[inline(always)]
     pub(crate) fn next_block<'b>(&mut self, buf: &'b mut BlockBuf) -> Option<FastBlock<'t, 'b>> {
-        let (bytes, len, start) = (self.text.as_bytes(), self.text.len(), self.pos);
+        let bytes = self.text.as_bytes();
+        let len = self.text.len();
+        let start = self.pos;
         if start >= len {
             return None;
         }
@@ -189,8 +168,12 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             return Some(FastBlock::Unmatched(&self.text[start..end]));
         }
 
+        // Fast path: decode a run of pure 3-byte main-block CJK into the stack buffer.
         let dst = buf.stack_chars.as_mut_ptr() as *mut u16;
-        let (mut pos, mut written) = (start, 0usize);
+        let mut pos = start;
+        let mut written = 0usize;
+        // Allow up to 4 extra trailing bytes for SIMD 16-byte/28-byte over-reads while
+        // guaranteeing at most `BLOCK_STACK_CAP` decoded `u16`s are written.
         let simd_end = start.saturating_add(BLOCK_STACK_CAP * 3 + 4).min(len);
         if let Some(min_bytes) = simd::CJK_DECODE_MIN_BYTES
             && simd_end - pos >= min_bytes
@@ -212,7 +195,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
         else {
             self.pos = pos;
             // SAFETY: `stack_chars[..written]` was initialized above.
-            let chars = unsafe { std::slice::from_raw_parts(dst as *const u16, written) };
+            let chars = unsafe { assume_init_slice(&buf.stack_chars[..written]) };
             return Some(FastBlock::Matched(MatchedBlock {
                 text: &self.text[start..pos],
                 chars,
@@ -227,6 +210,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             ));
         }
 
+        // Mixed-width block (ASCII, Ext-A, or non-BMP): materialize byte offsets on the stack.
         let off_ptr = buf.stack_offsets.as_mut_ptr() as *mut u32;
         // SAFETY: `written < BLOCK_STACK_CAP`, so `0..written` fits in `stack_offsets`.
         unsafe {
@@ -261,12 +245,8 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
         unsafe { *off_ptr.add(written) = (pos - start) as u32 };
         self.pos = pos;
         // SAFETY: `stack_chars[..written]` and `stack_offsets[..=written]` are initialized.
-        let (chars, offsets) = unsafe {
-            (
-                std::slice::from_raw_parts(dst as *const u16, written),
-                std::slice::from_raw_parts(off_ptr as *const u32, written + 1),
-            )
-        };
+        let chars = unsafe { assume_init_slice(&buf.stack_chars[..written]) };
+        let offsets = unsafe { assume_init_slice(&buf.stack_offsets[..=written]) };
         Some(FastBlock::Matched(MatchedBlock {
             text: &self.text[start..pos],
             chars,
@@ -288,14 +268,14 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
     ) -> MatchedBlock<'t, 'b> {
         let bytes = self.text.as_bytes();
         // SAFETY: `stack_chars[..written]` and (when `mixed`) `stack_offsets[..written]` were initialized by `next_block`.
-        let (stack_chars, stack_offsets) = unsafe {
-            let off_ptr = buf.stack_offsets.as_ptr() as *const u32;
-            (
-                std::slice::from_raw_parts(buf.stack_chars.as_ptr() as *const u16, written),
-                std::slice::from_raw_parts(off_ptr, if mixed { written } else { 0 }),
-            )
+        let stack_chars = unsafe { assume_init_slice(&buf.stack_chars[..written]) };
+        let stack_offsets = if mixed {
+            unsafe { assume_init_slice(&buf.stack_offsets[..written]) }
+        } else {
+            &[]
         };
-        let heap = buf.heap.get_or_insert_with(take_block_heap);
+
+        let heap = buf.heap.get_or_insert_with(|| Pooled::take_cold(&BLOCK_HEAP));
         heap.chars.clear();
         heap.offsets.clear();
         heap.chars.extend_from_slice(stack_chars);
@@ -308,7 +288,8 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
                 break;
             }
             if !mixed && char_len != 3 {
-                heap.offsets.extend((0..heap.chars.len()).map(|i| (i * 3) as u32));
+                let prev_len = heap.chars.len();
+                heap.offsets.extend((0..prev_len).map(|i| (i * 3) as u32));
                 mixed = true;
             }
             if mixed {

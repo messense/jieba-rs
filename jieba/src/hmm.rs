@@ -2,8 +2,10 @@ use std::cell::Cell;
 use std::io::BufRead;
 use std::mem::MaybeUninit;
 
+use crate::FxHashMap;
 use crate::errors::Error;
-use crate::{FxHashMap, SCRATCH_BUDGET, release_if_huge};
+use crate::scratch::{Pooled, ScratchBuf, assume_init_slice, release_if_huge};
+use crate::unicode::{char_count, is_skip_connector};
 use jieba_macros::generate_hmm_f32_data;
 
 pub const NUM_STATES: usize = 4;
@@ -16,11 +18,33 @@ pub enum State {
     Single = 3,
 }
 
+/// Allowed predecessor states for each state `(Begin=0, End=1, Middle=2, Single=3)`.
+///
+/// The first entry (`PREV_STATE_0`) has the lower state index (`End`/`Begin`)
+/// and the second (`PREV_STATE_1`) has the higher (`Single`/`Middle`).
+/// Strict `p0 > p1` comparisons in Viterbi therefore break ties toward the
+/// higher state, matching Python jieba.
 static ALLOWED_PREV_STATUS: [[State; 2]; NUM_STATES] = [
     [State::End, State::Single],
     [State::Begin, State::Middle],
     [State::Begin, State::Middle],
     [State::End, State::Single],
+];
+
+/// First predecessor index per state, aligned with `TRANS0` and SIMD shuffle lanes.
+pub(crate) const PREV_STATE_0: [usize; NUM_STATES] = [
+    ALLOWED_PREV_STATUS[0][0] as usize,
+    ALLOWED_PREV_STATUS[1][0] as usize,
+    ALLOWED_PREV_STATUS[2][0] as usize,
+    ALLOWED_PREV_STATUS[3][0] as usize,
+];
+
+/// Second predecessor index per state, aligned with `TRANS1` and SIMD shuffle lanes.
+pub(crate) const PREV_STATE_1: [usize; NUM_STATES] = [
+    ALLOWED_PREV_STATUS[0][1] as usize,
+    ALLOWED_PREV_STATUS[1][1] as usize,
+    ALLOWED_PREV_STATUS[2][1] as usize,
+    ALLOWED_PREV_STATUS[3][1] as usize,
 ];
 
 generate_hmm_f32_data!();
@@ -33,13 +57,9 @@ fn is_hmm_han_u16(c: u16) -> bool {
     (HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16).contains(&c)
 }
 
-#[inline(always)]
-pub(crate) fn is_skip_connector(b: u8) -> bool {
-    matches!(b, b'.' | b'_' | b'-')
-}
-
 fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
-    let (bytes, mut pos) = (text.as_bytes(), 0);
+    let bytes = text.as_bytes();
+    let mut pos = 0;
     while pos < bytes.len() {
         let cur = pos
             + bytes[pos..]
@@ -72,7 +92,10 @@ fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
 
 pub(crate) trait HmmParams {
     const IS_BUILTIN: bool = false;
+
     /// Forward pass writing 4-bit predecessor masks into `prev_bits[1..chars.len()]`.
+    ///
+    /// Bit `s` is set iff predecessor `PREV_STATE_0[s]` strictly beat `PREV_STATE_1[s]`.
     ///
     /// # Safety
     /// `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and for `IS_BUILTIN`
@@ -126,7 +149,7 @@ unsafe fn viterbi_decode_into<'p, P: HmmParams>(
             curr = ALLOWED_PREV_STATUS[curr as usize][usize::from((mask & (1u8 << (curr as u8))) == 0)];
             path.get_unchecked_mut(t - 1).write(curr);
         }
-        std::slice::from_raw_parts(path.as_ptr() as *const State, n)
+        assume_init_slice(&path[..n])
     }
 }
 
@@ -134,6 +157,13 @@ unsafe fn viterbi_decode_into<'p, P: HmmParams>(
 struct HmmScratch {
     prev_bits: Vec<MaybeUninit<u8>>,
     path: Vec<MaybeUninit<State>>,
+}
+
+impl ScratchBuf for HmmScratch {
+    fn trim(&mut self, max_bytes: usize) {
+        release_if_huge(&mut self.prev_bits, max_bytes);
+        release_if_huge(&mut self.path, max_bytes);
+    }
 }
 
 thread_local! {
@@ -153,7 +183,7 @@ unsafe fn viterbi_decode_and_emit_heap<'a, P: HmmParams>(
     words: &mut impl FnMut(&'a str, usize),
     params: &P,
 ) {
-    let mut scratch = HMM_SCRATCH.try_with(Cell::take).ok().flatten().unwrap_or_default();
+    let mut scratch = Pooled::take(&HMM_SCRATCH);
     let n = chars.len();
     if scratch.prev_bits.len() < n {
         scratch.prev_bits.resize(n, MaybeUninit::uninit());
@@ -161,12 +191,10 @@ unsafe fn viterbi_decode_and_emit_heap<'a, P: HmmParams>(
     if scratch.path.len() < n {
         scratch.path.resize(n, MaybeUninit::uninit());
     }
+    let HmmScratch { prev_bits, path } = &mut *scratch;
     // SAFETY: `prev_bits[..n]` and `path[..n]` have length `chars.len()`; caller upholds `params` preconditions.
-    let path = unsafe { viterbi_decode_into(chars, params, &mut scratch.prev_bits[..n], &mut scratch.path[..n]) };
-    emit_path(text, path, byte_at, words);
-    release_if_huge(&mut scratch.prev_bits, SCRATCH_BUDGET);
-    release_if_huge(&mut scratch.path, SCRATCH_BUDGET);
-    let _ = HMM_SCRATCH.try_with(|cell| cell.set(Some(scratch)));
+    let decoded = unsafe { viterbi_decode_into(chars, params, &mut prev_bits[..n], &mut path[..n]) };
+    emit_path(text, decoded, byte_at, words);
 }
 
 #[inline(always)]
@@ -176,7 +204,9 @@ fn emit_path<'a>(
     byte_at: impl Fn(usize) -> usize,
     words: &mut impl FnMut(&'a str, usize),
 ) {
-    let (n, mut begin, mut next) = (path.len(), 0usize, 0usize);
+    let n = path.len();
+    let mut begin = 0usize;
+    let mut next = 0usize;
     for (i, &st) in path.iter().enumerate() {
         match st {
             State::Begin => begin = i,
@@ -198,6 +228,11 @@ fn emit_path<'a>(
 
 /// Cut a Han run (`chars.len() >= 2`) using `params`.
 ///
+/// Most out-of-vocabulary Han runs in real text are 2–3 characters (unknown
+/// bigrams, names, short terms), so `n == 2` and `n == 3` evaluate the 2 or 4
+/// legal state paths directly for the builtin `f32` model without writing
+/// backpointers.
+///
 /// # Safety
 /// `chars.len() >= 2` and every char is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
 #[inline(always)]
@@ -210,11 +245,11 @@ unsafe fn cut_han_run_u16<'a, P: HmmParams>(
 ) {
     let n = chars.len();
     if P::IS_BUILTIN && n == 2 {
-        let (em0, em1) = (
-            BuiltinHmm::emit_probs_u16(chars[0]),
-            BuiltinHmm::emit_probs_u16(chars[1]),
-        );
-        let (o0, o2) = (byte_at(0), byte_at(2));
+        let em0 = BuiltinHmm::emit_probs_u16(chars[0]);
+        let em1 = BuiltinHmm::emit_probs_u16(chars[1]);
+        let o0 = byte_at(0);
+        let o2 = byte_at(2);
+        // Only two valid 2-char paths exist: BE (one 2-char word) vs SS (two 1-char words).
         if (INITIAL_PROBS[0] + em0[0]) + TRANS_PROBS[0][1] + em1[1]
             > (INITIAL_PROBS[3] + em0[3]) + TRANS_PROBS[3][3] + em1[3]
         {
@@ -227,19 +262,18 @@ unsafe fn cut_han_run_u16<'a, P: HmmParams>(
         return;
     }
     if P::IS_BUILTIN && n == 3 {
-        let (e0, e1, e2) = (
-            BuiltinHmm::emit_probs_u16(chars[0]),
-            BuiltinHmm::emit_probs_u16(chars[1]),
-            BuiltinHmm::emit_probs_u16(chars[2]),
-        );
-        let (b0, s0) = (INITIAL_PROBS[0] + e0[0], INITIAL_PROBS[3] + e0[3]);
-        let (s_sbe, s_bme, s_bes, s_sss) = (
-            ((s0 + TRANS_PROBS[3][0] + e1[0]) + TRANS_PROBS[0][1]) + e2[1],
-            ((b0 + TRANS_PROBS[0][2] + e1[2]) + TRANS_PROBS[2][1]) + e2[1],
-            ((b0 + TRANS_PROBS[0][1] + e1[1]) + TRANS_PROBS[1][3]) + e2[3],
-            ((s0 + TRANS_PROBS[3][3] + e1[3]) + TRANS_PROBS[3][3]) + e2[3],
-        );
-        let (o0, o3) = (byte_at(0), byte_at(3));
+        let e0 = BuiltinHmm::emit_probs_u16(chars[0]);
+        let e1 = BuiltinHmm::emit_probs_u16(chars[1]);
+        let e2 = BuiltinHmm::emit_probs_u16(chars[2]);
+        let b0 = INITIAL_PROBS[0] + e0[0];
+        let s0 = INITIAL_PROBS[3] + e0[3];
+        // Four valid 3-char paths: SBE, BME, BES, SSS.
+        let s_sbe = ((s0 + TRANS_PROBS[3][0] + e1[0]) + TRANS_PROBS[0][1]) + e2[1];
+        let s_bme = ((b0 + TRANS_PROBS[0][2] + e1[2]) + TRANS_PROBS[2][1]) + e2[1];
+        let s_bes = ((b0 + TRANS_PROBS[0][1] + e1[1]) + TRANS_PROBS[1][3]) + e2[3];
+        let s_sss = ((s0 + TRANS_PROBS[3][3] + e1[3]) + TRANS_PROBS[3][3]) + e2[3];
+        let o0 = byte_at(0);
+        let o3 = byte_at(3);
         if s_sbe.max(s_bme) > s_bes.max(s_sss) {
             if s_sbe > s_bme {
                 let o1 = byte_at(1);
@@ -253,7 +287,8 @@ unsafe fn cut_han_run_u16<'a, P: HmmParams>(
             words(&text[o0..o2], 2);
             words(&text[o2..o3], 1);
         } else {
-            let (o1, o2) = (byte_at(1), byte_at(2));
+            let o1 = byte_at(1);
+            let o2 = byte_at(2);
             words(&text[o0..o1], 1);
             words(&text[o1..o2], 1);
             words(&text[o2..o3], 1);
@@ -263,14 +298,11 @@ unsafe fn cut_han_run_u16<'a, P: HmmParams>(
 
     const STACK_MAX: usize = 64;
     if n <= STACK_MAX {
-        let (mut prev_bits, mut path) = ([MaybeUninit::uninit(); STACK_MAX], [MaybeUninit::uninit(); STACK_MAX]);
+        let mut prev_bits = [MaybeUninit::uninit(); STACK_MAX];
+        let mut path = [MaybeUninit::uninit(); STACK_MAX];
         // SAFETY: `2 <= n <= STACK_MAX`, caller guarantees Han range.
-        emit_path(
-            text,
-            unsafe { viterbi_decode_into(chars, params, &mut prev_bits[..n], &mut path[..n]) },
-            byte_at,
-            words,
-        );
+        let decoded = unsafe { viterbi_decode_into(chars, params, &mut prev_bits[..n], &mut path[..n]) };
+        emit_path(text, decoded, byte_at, words);
     } else {
         // SAFETY: `n > STACK_MAX >= 2`, caller guarantees Han range.
         unsafe { viterbi_decode_and_emit_heap(text, chars, byte_at, words, params) };
@@ -293,14 +325,15 @@ fn cut_block_with<'a, P: HmmParams>(
         while j < y && is_hmm_han_u16(b.chars[j]) == matched {
             j += 1;
         }
-        let (start, end) = (byte_at(i), byte_at(j));
+        let start = byte_at(i);
+        let end = byte_at(j);
         if matched && j - i > 1 {
             // SAFETY: `j - i >= 2` and every char in `b.chars[i..j]` passed `is_hmm_han_u16`.
             unsafe { cut_han_run_u16(b.text, &b.chars[i..j], |k| byte_at(i + k), words, params) };
         } else if matched || !b.has_ascii {
             words(&b.text[start..end], j - i);
         } else {
-            for_each_skip_part(&b.text[start..end], |part| words(part, crate::char_count(part)));
+            for_each_skip_part(&b.text[start..end], |part| words(part, char_count(part)));
         }
         i = j;
     }
@@ -334,26 +367,29 @@ pub struct HmmModel {
 impl HmmParams for HmmModel {
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
         let t = &self.trans_probs;
-        let (t0, t1) = (
-            [t[1][0], t[0][1], t[0][2], t[1][3]],
-            [t[3][0], t[2][1], t[2][2], t[3][3]],
-        );
+        let t0: [f64; NUM_STATES] = std::array::from_fn(|s| t[PREV_STATE_0[s]][s]);
+        let t1: [f64; NUM_STATES] = std::array::from_fn(|s| t[PREV_STATE_1[s]][s]);
         let emit = |ch: u16| self.emit_probs.get(&ch).copied().unwrap_or([MIN_FLOAT_F64; NUM_STATES]);
         let em0 = emit(chars[0]);
         let mut v = std::array::from_fn(|i| self.initial_probs[i] + em0[i]);
-        let (y0, y1) = ([1, 0, 0, 1], [3, 2, 2, 3]);
         for step in 1..chars.len() {
             let em = emit(chars[step]);
-            let (mut mask, mut next) = (0u8, [0.0f64; NUM_STATES]);
+            let mut mask = 0u8;
+            let mut next = [0.0f64; NUM_STATES];
             for s in 0..NUM_STATES {
-                let (p0, p1) = ((v[y0[s]] + t0[s]) + em[s], (v[y1[s]] + t1[s]) + em[s]);
+                let p0 = (v[PREV_STATE_0[s]] + t0[s]) + em[s];
+                let p1 = (v[PREV_STATE_1[s]] + t1[s]) + em[s];
                 next[s] = if p0 > p1 { p0 } else { p1 };
                 mask |= u8::from(p0 > p1) << s;
             }
             v = next;
             prev_bits[step].write(mask);
         }
-        if v[1] > v[3] { State::End } else { State::Single }
+        if v[State::End as usize] > v[State::Single as usize] {
+            State::End
+        } else {
+            State::Single
+        }
     }
 }
 
@@ -379,8 +415,9 @@ impl HmmModel {
                 .try_into()
                 .map_err(|v: Vec<_>| err(format!("expected {NUM_STATES} values, got {}", v.len())))
         };
-        let (initial_probs, mut trans_probs, mut emit_probs) =
-            (row(&lines[0])?, [[0.0; NUM_STATES]; NUM_STATES], FxHashMap::default());
+        let initial_probs = row(&lines[0])?;
+        let mut trans_probs = [[0.0; NUM_STATES]; NUM_STATES];
+        let mut emit_probs = FxHashMap::default();
         for i in 0..NUM_STATES {
             trans_probs[i] = row(&lines[1 + i])?;
             for pair in lines[5 + i].split(',').map(str::trim).filter(|p| !p.is_empty()) {

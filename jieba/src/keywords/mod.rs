@@ -1,13 +1,13 @@
-use crate::Jieba;
+use crate::{Jieba, TagHint};
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hasher};
-#[cfg(feature = "textrank")]
-use std::mem::MaybeUninit;
 use std::sync::LazyLock;
 
 use ordered_float::OrderedFloat;
+
+use crate::unicode::{is_cjk_main, is_cjk_main_utf8};
 
 #[cfg(feature = "textrank")]
 pub mod textrank;
@@ -70,19 +70,11 @@ impl<'a, V: Copy + Default, const CAP: usize, const SLOTS: usize> SmallWordTable
         &self.entries[..self.len]
     }
 
+    #[cfg(feature = "tfidf")]
     #[inline(always)]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [SmallEntry<'a, V>] {
         &mut self.entries[..self.len]
     }
-}
-
-/// # Safety
-/// Every element in `slice` must be initialized.
-#[cfg(feature = "textrank")]
-#[inline(always)]
-pub(crate) unsafe fn assume_init_slice<T>(slice: &[MaybeUninit<T>]) -> &[T] {
-    // SAFETY: caller guarantees every element in `slice` is initialized.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const T, slice.len()) }
 }
 
 /// Ranked candidate for top-k extraction (higher `weight` first; ties broken by `tie` ascending).
@@ -111,7 +103,7 @@ pub(crate) fn collect_top_keywords<'a, T: Copy + Ord + Default>(
     jieba: &Jieba,
     top_k: usize,
     iter: impl ExactSizeIterator<Item = Ranked<T>>,
-    word_and_hint: impl Fn(usize) -> (&'a str, i32),
+    word_and_hint: impl Fn(usize) -> (&'a str, TagHint),
 ) -> Vec<Keyword> {
     let to_kw = |r: Ranked<T>| {
         let (word, hint) = word_and_hint(r.2 as usize);
@@ -222,10 +214,10 @@ impl KeywordExtractConfig {
         if char_len < self.min_keyword_length {
             return false;
         }
+        // Main-block CJK ideographs never lowercase to ASCII (unlike e.g. U+212A 'K' -> 'k'),
+        // so when every stop word is ASCII, any token starting with a CJK main-block char cannot match.
         let b = s.as_bytes();
-        if self.all_stop_words_ascii
-            && (matches!(b.first(), Some(0xE5..=0xE9)) || (b.len() >= 2 && b[0] == 0xE4 && b[1] >= 0xB8))
-        {
+        if self.all_stop_words_ascii && b.len() >= 2 && is_cjk_main_utf8(b[0], b[1]) {
             return true;
         }
         self.is_keyword_checked_len(s)
@@ -254,7 +246,7 @@ impl KeywordExtractConfig {
             }
         }
         !s.chars()
-            .any(|c| !crate::is_cjk_main(c) && (c.is_ascii_uppercase() || (!c.is_ascii() && c.to_lowercase().ne([c]))))
+            .any(|c| !is_cjk_main(c) && (c.is_ascii_uppercase() || (!c.is_ascii() && c.to_lowercase().ne([c]))))
             || !self.stop_words_lookup.contains(&s.to_lowercase())
     }
 }

@@ -5,10 +5,11 @@ use ordered_float::OrderedFloat;
 
 use super::{
     Keyword, KeywordExtract, KeywordExtractConfig, KeywordExtractConfigBuilder, Ranked, SmallEntry, SmallWordTable,
-    assume_init_slice, collect_top_keywords,
+    collect_top_keywords,
 };
 use crate::FxHashMap as HashMap;
-use crate::Jieba;
+use crate::scratch::{assume_init_slice, assume_init_slice_mut};
+use crate::{Jieba, TagHint};
 
 /// TextRank keyword extractor (requires the `textrank` feature).
 #[derive(Debug)]
@@ -108,7 +109,7 @@ impl StateDiagram {
 }
 
 #[inline(always)]
-fn collect_ranked(jieba: &Jieba, ranking: &[f64], unique: &[(&str, i32)], top_k: usize) -> Vec<Keyword> {
+fn collect_ranked(jieba: &Jieba, ranking: &[f64], unique: &[(&str, TagHint)], top_k: usize) -> Vec<Keyword> {
     collect_top_keywords(
         jieba,
         top_k,
@@ -122,14 +123,14 @@ fn collect_ranked(jieba: &Jieba, ranking: &[f64], unique: &[(&str, i32)], top_k:
 
 struct Spilled<'a> {
     word2id: HashMap<&'a str, Option<usize>>,
-    unique: Vec<(&'a str, i32)>,
+    unique: Vec<(&'a str, TagHint)>,
     cands: Vec<Option<usize>>,
 }
 
 impl<'a> Spilled<'a> {
     #[cold]
     #[inline(never)]
-    fn from_small(seen: &[SmallEntry<'a, u8>], uniq: &[(&'a str, i32)], cands_s: &[u8], slen: usize) -> Box<Self> {
+    fn from_small(seen: &[SmallEntry<'a, u8>], uniq: &[(&'a str, TagHint)], cands_s: &[u8], slen: usize) -> Box<Self> {
         const MAX_INITIAL_WORDS: usize = 1 << 10;
         let tokens_guess = (slen / 4).max(cands_s.len() + 1);
         let words_guess = (tokens_guess / 2).clamp(seen.len() + 1, MAX_INITIAL_WORDS);
@@ -144,7 +145,7 @@ impl<'a> Spilled<'a> {
         Box::new(Spilled { word2id, unique, cands })
     }
 
-    fn push(&mut self, is_kw: bool, w: &'a str, hint: i32, allowed: impl FnOnce() -> bool) {
+    fn push(&mut self, is_kw: bool, w: &'a str, hint: TagHint, allowed: impl FnOnce() -> bool) {
         let id = is_kw.then(|| {
             *self.word2id.entry(w).or_insert_with(|| {
                 allowed().then(|| {
@@ -161,6 +162,7 @@ impl KeywordExtract for TextRank {
     /// Extract the `top_k` keywords from `sentence` using TextRank, optionally filtered by `allowed_pos`.
     ///
     /// ```
+    /// # #[cfg(feature = "default-dict")] {
     /// use jieba_rs::{Jieba, KeywordExtract, TextRank};
     /// let jieba = Jieba::new();
     /// let top_k = TextRank::default().extract_keywords(
@@ -169,12 +171,13 @@ impl KeywordExtract for TextRank {
     ///     6, vec!["ns".into(), "n".into(), "vn".into(), "v".into()],
     /// );
     /// assert_eq!(top_k.iter().map(|x| &x.keyword).collect::<Vec<_>>(), vec!["吉林", "欧亚", "置业", "实现", "收入", "子公司"]);
+    /// # }
     /// ```
     fn extract_keywords(&self, jieba: &Jieba, sentence: &str, top_k: usize, allowed_pos: Vec<String>) -> Vec<Keyword> {
         if top_k == 0 {
             return Vec::new();
         }
-        let allowed = |word: &str, hint: i32| {
+        let allowed = |word: &str, hint: TagHint| {
             allowed_pos.is_empty() || {
                 let tag = jieba.resolve_tag(word, hint, false);
                 allowed_pos.iter().any(|p| p == tag)
@@ -184,9 +187,11 @@ impl KeywordExtract for TextRank {
         const MAX_W: usize = 32;
         const MAX_TOK: usize = 256;
         let mut seen: SmallWordTable<'_, u8, MAX_W, 64> = SmallWordTable::new();
-        let mut unique = [const { MaybeUninit::<(&str, i32)>::uninit() }; MAX_W];
+        let mut unique = [const { MaybeUninit::<(&str, TagHint)>::uninit() }; MAX_W];
         let mut cands = [MaybeUninit::<u8>::uninit(); MAX_TOK];
-        let (mut uniq_len, mut cands_len, mut spilled) = (0usize, 0usize, None::<Box<Spilled<'_>>>);
+        let mut uniq_len = 0usize;
+        let mut cands_len = 0usize;
+        let mut spilled: Option<Box<Spilled<'_>>> = None;
 
         jieba.cut_each(sentence, self.config.use_hmm(), |t, hint, _| {
             let is_kw = self.config.is_keyword_with_len(t.word, t.end - t.start);
@@ -215,12 +220,8 @@ impl KeywordExtract for TextRank {
                 cands_len += 1;
             } else {
                 // SAFETY: `unique[..uniq_len]` and `cands[..cands_len]` are initialized.
-                let (su, sc) = unsafe {
-                    (
-                        assume_init_slice(&unique[..uniq_len]),
-                        assume_init_slice(&cands[..cands_len]),
-                    )
-                };
+                let su = unsafe { assume_init_slice(&unique[..uniq_len]) };
+                let sc = unsafe { assume_init_slice(&cands[..cands_len]) };
                 spilled
                     .insert(Spilled::from_small(seen.as_slice(), su, sc, sentence.len()))
                     .push(is_kw, t.word, hint, || allowed(t.word, hint));
@@ -234,26 +235,28 @@ impl KeywordExtract for TextRank {
             return Vec::new();
         }
         // SAFETY: `unique[..uniq_len]` and `cands[..cands_len]` are initialized.
-        let (su, sc) = unsafe {
-            (
-                assume_init_slice(&unique[..uniq_len]),
-                assume_init_slice(&cands[..cands_len]),
-            )
-        };
+        let su = unsafe { assume_init_slice(&unique[..uniq_len]) };
+        let sc = unsafe { assume_init_slice(&cands[..cands_len]) };
         self.rank_small(jieba, top_k, su, sc)
     }
 }
 
 impl TextRank {
+    /// Stack-allocated fast path for small graphs (`n <= 32` unique keywords, `<= 256` tokens).
+    ///
+    /// Builds a symmetric `n × n` adjacency count matrix plus per-row `u32` neighbour bitmasks
+    /// on the stack, compacts non-zero edges into a CSR representation with pre-scaled
+    /// `DAMPING / outflow[dst]` weights, and runs 20 Gauss-Seidel iterations with 2× unrolling.
     #[inline(always)]
-    fn rank_small(&self, jieba: &Jieba, top_k: usize, s_uniq: &[(&str, i32)], s_cands: &[u8]) -> Vec<Keyword> {
+    fn rank_small(&self, jieba: &Jieba, top_k: usize, s_uniq: &[(&str, TagHint)], s_cands: &[u8]) -> Vec<Keyword> {
         const MAX_W: usize = 32;
         let n = s_uniq.len();
         let mut adj_u = [MaybeUninit::<u16>::uninit(); MAX_W * MAX_W];
         adj_u[..n * n].fill(MaybeUninit::new(0));
         // SAFETY: `adj_u[..n * n]` was initialized to 0 above.
-        let adj = unsafe { std::slice::from_raw_parts_mut(adj_u.as_mut_ptr() as *mut u16, n * n) };
-        let (mut row_mask, mut outflow) = ([0u32; MAX_W], [0u32; MAX_W]);
+        let adj = unsafe { assume_init_slice_mut(&mut adj_u[..n * n]) };
+        let mut row_mask = [0u32; MAX_W];
+        let mut outflow = [0u32; MAX_W];
 
         for i in 0..s_cands.len() {
             // SAFETY: `i < s_cands.len()`.
@@ -261,8 +264,11 @@ impl TextRank {
             if u >= REJECTED_ID {
                 continue;
             }
-            let (u, end) = (u as usize, i.saturating_add(self.span).min(s_cands.len()));
-            let (u_row, mut u_mask, mut u_out) = (u * n, 0u32, 0u32);
+            let u = u as usize;
+            let end = i.saturating_add(self.span).min(s_cands.len());
+            let u_row = u * n;
+            let mut u_mask = 0u32;
+            let mut u_out = 0u32;
             for j in i + 1..end {
                 // SAFETY: `j < end <= s_cands.len()`, and any valid `u, v < n <= MAX_W`.
                 unsafe {
@@ -291,9 +297,12 @@ impl TextRank {
                 scale[j] = DAMPING / outflow[j] as f64;
             }
         }
+
+        // Compact non-zero adjacency entries into CSR using the per-row bitmasks.
         let mut dst = [MaybeUninit::<u8>::uninit(); MAX_W * MAX_W];
         let mut share = [MaybeUninit::<f64>::uninit(); MAX_W * MAX_W];
-        let (mut offsets, mut m) = ([0u16; MAX_W + 1], 0usize);
+        let mut offsets = [0u16; MAX_W + 1];
+        let mut m = 0usize;
         for i in 0..n {
             offsets[i] = m as u16;
             let mut bits = row_mask[i];
@@ -311,17 +320,18 @@ impl TextRank {
             }
         }
         offsets[n] = m as u16;
+
         let mut ranking = [1.0 / n as f64; MAX_W];
         // SAFETY: `dst[..m]` and `share[..m]` were initialized above, and every `dst[k] < n <= MAX_W`.
         unsafe {
-            let (dst_s, share_s) = (assume_init_slice(&dst[..m]), assume_init_slice(&share[..m]));
+            let dst_s = assume_init_slice(&dst[..m]);
+            let share_s = assume_init_slice(&share[..m]);
             for _ in 0..20 {
                 for i in 0..n {
-                    let (mut k, end) = (
-                        *offsets.get_unchecked(i) as usize,
-                        *offsets.get_unchecked(i + 1) as usize,
-                    );
-                    let (mut s0, mut s1) = (ONE_MINUS_D, 0.0);
+                    let mut k = *offsets.get_unchecked(i) as usize;
+                    let end = *offsets.get_unchecked(i + 1) as usize;
+                    let mut s0 = ONE_MINUS_D;
+                    let mut s1 = 0.0;
                     while k + 2 <= end {
                         let d0 = *dst_s.get_unchecked(k) as usize;
                         let d1 = *dst_s.get_unchecked(k + 1) as usize;
@@ -346,7 +356,7 @@ impl TextRank {
         &self,
         jieba: &Jieba,
         top_k: usize,
-        unique: &[(&str, i32)],
+        unique: &[(&str, TagHint)],
         cands: &[Option<usize>],
     ) -> Vec<Keyword> {
         if unique.is_empty() {
@@ -493,7 +503,7 @@ mod tests {
         let small = extractor.extract_keywords(&jieba, sentence, 20, vec![]);
 
         let mut word2id: HashMap<&str, usize> = HashMap::default();
-        let mut unique_words: Vec<(&str, i32)> = Vec::new();
+        let mut unique_words: Vec<(&str, TagHint)> = Vec::new();
         let mut candidate_ids: Vec<Option<usize>> = Vec::new();
         jieba.cut_each(sentence, extractor.config.use_hmm(), |t, hint, _| {
             let id = if extractor.config.is_keyword_with_len(t.word, t.end - t.start) {
