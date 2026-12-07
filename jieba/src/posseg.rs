@@ -6,154 +6,70 @@ use std::sync::OnceLock;
 use crate::FxHashMap;
 
 const MIN_FLOAT: f32 = -1.0e20;
-const NUM_POS: usize = 4; // B=0, M=1, E=2, S=3
+const NUM_POS: usize = 4;
 const NUM_TAGS: usize = 64;
 const NUM_STATES: usize = NUM_POS * NUM_TAGS;
 const HALF_STATES: usize = NUM_STATES / 2;
-
-/// Positions that may precede each position: B after {E, S}, M and E after
-/// {B, M}, S after {E, S}. The transition table only ever contains these pairs,
-/// so restricting the search to them is exact and halves the inner loop.
-const PREV_POS: [[usize; 2]; NUM_POS] = [[2, 3], [0, 1], [0, 1], [2, 3]];
-
-#[inline(always)]
-fn state_pos(idx: usize) -> usize {
-    idx / NUM_TAGS
-}
-
-#[inline(always)]
-fn state_tag(idx: usize) -> usize {
-    idx % NUM_TAGS
-}
-
-/// Candidate states of one character, with the emission log-prob of each,
-/// as a range of `PossegData::states`.
-///
-/// States are sorted ascending, so they are grouped by position;
-/// `start + bounds_end[p - 1]..start + bounds_end[p]` (with `bounds_end[-1] == 0`)
-/// is the range of states with position `p`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CharStates {
-    start: u32,
-    /// Cumulative end offsets for positions 0, 1, 2, 3 (start of position 0 is always 0).
-    bounds_end: [u16; NUM_POS],
-}
-
-/// Characters with a direct row index.
 const CHAR_INDEX_LEN: usize = 0x1_0000;
+const PREV_POS: [[usize; 2]; NUM_POS] = [[2, 3], [0, 1], [0, 1], [2, 3]];
 
 #[repr(C, align(4))]
 struct AlignedBytes<const N: usize>([u8; N]);
 
-const POSSEG_RAW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/posseg.bin"));
-static POSSEG_ALIGNED: AlignedBytes<{ POSSEG_RAW.len() }> =
+static POSSEG_ALIGNED: AlignedBytes<{ include_bytes!(concat!(env!("OUT_DIR"), "/posseg.bin")).len() }> =
     AlignedBytes(*include_bytes!(concat!(env!("OUT_DIR"), "/posseg.bin")));
-
-const POSSEG_MAGIC: u32 = 0x504F_5331;
 
 pub(crate) struct PossegData {
     tags: [&'static str; NUM_TAGS],
     start_prob: &'static [f32; NUM_STATES],
-    /// Half-width 256×128 transition matrix, transposed: `trans_prob[to][from & 127]`
-    /// is the log-prob (`PREV_POS` restricts `from` to `{E,S}` = `128..256` for
-    /// `{B,S}` and `{B,M}` = `0..128` for `{M,E}`).
     trans_prob: &'static [[f32; HALF_STATES]; NUM_STATES],
-    /// Per character: the states it can take, each paired with its emission
-    /// log-prob, so the Viterbi pass does a single lookup per character.
     states: &'static [u8],
     emits: &'static [f32],
-    /// Row of each BMP character, an index into `rows`; 0 is the empty row,
-    /// for characters the model has never seen.
     char_index: &'static [u16; CHAR_INDEX_LEN],
-    rows: &'static [CharStates],
+    row_offsets: &'static [u32],
 }
 
 static POSSEG: OnceLock<PossegData> = OnceLock::new();
 
-pub(crate) fn posseg_data() -> &'static PossegData {
-    POSSEG.get_or_init(load_posseg_data)
+/// Reinterpret `len` elements of `T` from 4-byte aligned `bytes[*off..]` and advance `*off` (padded to 4).
+///
+/// # Safety
+/// `bytes.as_ptr()` and `*off` must be 4-byte aligned, `align_of::<T>() <= 4`, and the slice must hold valid native-endian `T`s.
+unsafe fn take_slice<T>(bytes: &'static [u8], off: &mut usize, len: usize) -> &'static [T] {
+    let byte_len = len * std::mem::size_of::<T>();
+    let ptr = bytes[*off..*off + byte_len].as_ptr() as *const T;
+    *off += (byte_len + 3) & !3;
+    // SAFETY: caller upholds alignment and validity; range was bounds-checked above.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
-#[inline(always)]
-fn align4(n: usize) -> usize {
-    (n + 3) & !3
-}
-
-#[inline(always)]
-fn read_u32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-/// Build the runtime POS model from the precompiled target-endian binary blob, bypassing the cache.
 pub(crate) fn load_posseg_data() -> PossegData {
-    let bytes: &'static [u8] = &POSSEG_ALIGNED.0;
-    let n_rows = read_u32(bytes, 0) as usize;
-    let n_pairs = read_u32(bytes, 4) as usize;
-    let tags_len = read_u32(bytes, 8) as usize;
-    assert_eq!(
-        read_u32(bytes, 12),
-        POSSEG_MAGIC,
-        "posseg.bin format/endianness mismatch"
-    );
-
-    let mut off = 16;
-
-    // 1. start_prob: [f32; 256]
-    let start_bytes = &bytes[off..off + NUM_STATES * 4];
-    // SAFETY: `build.rs` emits target-native endianness, `POSSEG_ALIGNED` is 4-byte aligned,
-    // `off` is a multiple of 4, and `start_bytes.len() == NUM_STATES * 4`.
-    let start_prob: &'static [f32; NUM_STATES] = unsafe { &*(start_bytes.as_ptr() as *const [f32; NUM_STATES]) };
-    off += NUM_STATES * 4;
-
-    // 2. trans_prob: [[f32; 128]; 256]
-    let trans_bytes = &bytes[off..off + NUM_STATES * HALF_STATES * 4];
-    // SAFETY: `POSSEG_ALIGNED` is 4-byte aligned, `off` is a multiple of 4,
-    // and `trans_bytes.len() == NUM_STATES * HALF_STATES * 4`.
-    let trans_prob: &'static [[f32; HALF_STATES]; NUM_STATES] =
-        unsafe { &*(trans_bytes.as_ptr() as *const [[f32; HALF_STATES]; NUM_STATES]) };
-    off += NUM_STATES * HALF_STATES * 4;
-
-    // 3. emits_flat: [f32; n_pairs]
-    let emits_bytes = &bytes[off..off + n_pairs * 4];
-    // SAFETY: `POSSEG_ALIGNED` is 4-byte aligned, `off` is a multiple of 4,
-    // and `emits_bytes.len() == n_pairs * 4`.
-    let emits: &'static [f32] = unsafe { std::slice::from_raw_parts(emits_bytes.as_ptr() as *const f32, n_pairs) };
-    off += n_pairs * 4;
-
-    // 4. rows_meta: [CharStates; n_rows] (12 bytes each, 4-byte aligned)
-    let rows_bytes = &bytes[off..off + n_rows * 12];
-    const { assert!(std::mem::size_of::<CharStates>() == 12 && std::mem::align_of::<CharStates>() == 4) };
-    // SAFETY: `POSSEG_ALIGNED` is 4-byte aligned, `off` is a multiple of 4,
-    // and `CharStates` is `#[repr(C)]` with size 12 and alignment 4.
-    let rows: &'static [CharStates] =
-        unsafe { std::slice::from_raw_parts(rows_bytes.as_ptr() as *const CharStates, n_rows) };
-    off += n_rows * 12;
-
-    // 5. char_index: [u16; 65536]
-    let char_index_bytes = &bytes[off..off + CHAR_INDEX_LEN * 2];
-    // SAFETY: `POSSEG_ALIGNED` is 4-byte aligned (thus 2-byte aligned), `off` is
-    // a multiple of 4, and `char_index_bytes.len() == CHAR_INDEX_LEN * 2`.
-    let char_index: &'static [u16; CHAR_INDEX_LEN] =
-        unsafe { &*(char_index_bytes.as_ptr() as *const [u16; CHAR_INDEX_LEN]) };
-    off += CHAR_INDEX_LEN * 2;
-
-    // 6. states_flat: [u8; n_pairs]
-    let states: &'static [u8] = &bytes[off..off + n_pairs];
-    off += align4(n_pairs);
-
-    // 7. tags: 64 length-prefixed UTF-8 strings
-    let tags_bytes = &bytes[off..off + tags_len];
-    let mut tags = [""; NUM_TAGS];
-    let mut cursor = 0;
-    for slot in &mut tags {
+    let (bytes, mut off): (&'static [u8], usize) = (&POSSEG_ALIGNED.0, 0);
+    // SAFETY: `build.rs` writes 4-byte aligned target-native-endian sections matching `POSSEG_MAGIC`.
+    let hdr = unsafe { take_slice::<u32>(bytes, &mut off, 4) };
+    let (n_offs, n_pairs, tags_len) = (hdr[0] as usize, hdr[1] as usize, hdr[2] as usize);
+    assert_eq!(hdr[3], 0x504F_5332);
+    // SAFETY: each section has align <= 4 and exact target-native layout verified by `POSSEG_MAGIC`.
+    let (start_prob, trans_prob, emits, row_offsets, char_index, states) = unsafe {
+        (
+            take_slice::<f32>(bytes, &mut off, NUM_STATES).try_into().unwrap(),
+            take_slice::<[f32; HALF_STATES]>(bytes, &mut off, NUM_STATES)
+                .try_into()
+                .unwrap(),
+            take_slice::<f32>(bytes, &mut off, n_pairs),
+            take_slice::<u32>(bytes, &mut off, n_offs),
+            take_slice::<u16>(bytes, &mut off, CHAR_INDEX_LEN).try_into().unwrap(),
+            take_slice::<u8>(bytes, &mut off, n_pairs),
+        )
+    };
+    let (tags_bytes, mut cursor) = (&bytes[off..off + tags_len], 0);
+    let tags = std::array::from_fn(|_| {
         let len = tags_bytes[cursor] as usize;
-        cursor += 1;
-        // SAFETY: `build.rs` writes valid UTF-8 slices from `posseg.txt`.
-        *slot = unsafe { std::str::from_utf8_unchecked(&tags_bytes[cursor..cursor + len]) };
-        cursor += len;
-    }
-
+        // SAFETY: `build.rs` writes valid UTF-8 tag slices from `posseg.txt`.
+        let s = unsafe { std::str::from_utf8_unchecked(&tags_bytes[cursor + 1..cursor + 1 + len]) };
+        cursor += 1 + len;
+        s
+    });
     PossegData {
         tags,
         start_prob,
@@ -161,306 +77,167 @@ pub(crate) fn load_posseg_data() -> PossegData {
         states,
         emits,
         char_index,
-        rows,
+        row_offsets,
     }
 }
 
 impl PossegData {
-    /// The candidate states of `ch`, with their emission log-probs.
     #[inline(always)]
-    fn char_states(&self, ch: char) -> CharStates {
-        let row = if (ch as usize) < CHAR_INDEX_LEN {
-            self.char_index[ch as usize]
-        } else {
-            0
-        };
-        self.rows[row as usize]
-    }
-
-    /// All states of a row, each with its emission log-prob.
-    #[inline(always)]
-    fn all(&self, row: CharStates) -> (&[u8], &[f32]) {
-        let start = row.start as usize;
-        let end = start + row.bounds_end[NUM_POS - 1] as usize;
-        (&self.states[start..end], &self.emits[start..end])
-    }
-
-    /// The states of a row with position `pos`, each with its emission log-prob.
-    #[inline(always)]
-    fn with_pos(&self, row: CharStates, pos: usize) -> (&[u8], &[f32]) {
-        let b_start = if pos == 0 { 0 } else { row.bounds_end[pos - 1] as usize };
-        let b_end = row.bounds_end[pos] as usize;
-        let start = row.start as usize + b_start;
-        let end = row.start as usize + b_end;
-        (&self.states[start..end], &self.emits[start..end])
-    }
-
-    #[inline(always)]
-    fn tag_str(&self, tag_idx: usize) -> &'static str {
-        self.tags[tag_idx]
+    fn states_for(&self, ch: char) -> (&[u8], &[f32]) {
+        let ri = self.char_index.get(ch as usize).copied().unwrap_or(0) as usize;
+        let (s, e) = (self.row_offsets[ri] as usize, self.row_offsets[ri + 1] as usize);
+        (&self.states[s..e], &self.emits[s..e])
     }
 }
 
-/// Reusable Viterbi buffers, so tagging a short OOV word allocates nothing.
 #[derive(Default)]
-struct Scratch {
+struct TlsState {
     chars: Vec<(usize, char)>,
-    /// Backpointers, `c_len × NUM_STATES`.
     prev: Vec<u8>,
     path: Vec<u8>,
-    /// States reachable at the previous step, with their scores.
     live: Vec<(u8, f32)>,
     next_live: Vec<(u8, f32)>,
+    cache: FxHashMap<Box<str>, &'static str>,
 }
 
-impl Scratch {
-    fn release_if_huge(&mut self) {
-        crate::release_if_huge(&mut self.chars, crate::SCRATCH_BUDGET);
-        crate::release_if_huge(&mut self.prev, crate::SCRATCH_BUDGET);
-        crate::release_if_huge(&mut self.path, crate::SCRATCH_BUDGET);
-        crate::release_if_huge(&mut self.live, crate::SCRATCH_BUDGET);
-        crate::release_if_huge(&mut self.next_live, crate::SCRATCH_BUDGET);
-    }
-}
-
-/// Position-group boundaries of a state list sorted ascending by state.
-#[inline]
 fn pos_bounds(states: &[(u8, f32)]) -> [u16; NUM_POS + 1] {
-    let mut bounds = [0u16; NUM_POS + 1];
-    for pos in 0..NUM_POS {
-        bounds[pos + 1] = states.partition_point(|&(s, _)| state_pos(s as usize) <= pos) as u16;
+    let mut b = [0u16; NUM_POS + 1];
+    for p in 0..NUM_POS {
+        b[p + 1] = states.partition_point(|&(s, _)| (s as usize) / NUM_TAGS <= p) as u16;
     }
-    bounds
+    b
 }
 
 thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+    static TLS: RefCell<TlsState> = RefCell::new(TlsState::default());
 }
 
-/// A word span decoded from the best state path: byte range and tag.
-type Span<'a> = (usize, usize, &'a str);
-
-/// Runs Viterbi over `chars` and feeds each decoded span to `emit`, in order.
-fn viterbi_posseg(data: &PossegData, scratch: &mut Scratch, mut emit: impl FnMut(Span<'static>)) {
-    let chars = &scratch.chars;
-    let c_len = chars.len();
+fn viterbi_posseg(data: &PossegData, sc: &mut TlsState, mut emit: impl FnMut((usize, usize, &'static str))) {
+    let c_len = sc.chars.len();
     if c_len == 0 {
         return;
     }
-
-    let str_end = chars[c_len - 1].0 + chars[c_len - 1].1.len_utf8();
-
-    // Single character: just pick the best S state
-    if c_len == 1 {
-        let ch = chars[0].1;
-        let mut best: Option<(f32, u8)> = None;
-        let (st, ems) = data.with_pos(data.char_states(ch), 3);
-        for (&s, &em) in st.iter().zip(ems) {
-            let prob = data.start_prob[s as usize] + em;
-            if prob > MIN_FLOAT && best.is_none_or(|(bp, _)| prob >= bp) {
-                best = Some((prob, s));
-            }
-        }
-        let tag = match best {
-            Some((_, s)) => data.tag_str(state_tag(s as usize)),
-            None => "x",
-        };
-        emit((chars[0].0, str_end, tag));
-        return;
-    }
-
-    let live = &mut scratch.live;
-    let next_live = &mut scratch.next_live;
-    live.clear();
-
-    // Initialize t=0
-    let first_ch = chars[0].1;
-    let (st, ems) = data.all(data.char_states(first_ch));
+    let str_end = sc.chars[c_len - 1].0 + sc.chars[c_len - 1].1.len_utf8();
+    sc.live.clear();
+    let (st, ems) = data.states_for(sc.chars[0].1);
     for (&s, &em) in st.iter().zip(ems) {
-        let prob = data.start_prob[s as usize] + em;
-        if prob > MIN_FLOAT {
-            live.push((s, prob));
+        let p = data.start_prob[s as usize] + em;
+        if p > MIN_FLOAT {
+            sc.live.push((s, p));
         }
     }
-    if live.is_empty() {
-        emit((chars[0].0, str_end, "x"));
-        return;
+    if sc.live.is_empty() {
+        return emit((sc.chars[0].0, str_end, "x"));
     }
-    let mut bounds = pos_bounds(live);
+    let mut bounds = pos_bounds(&sc.live);
+    sc.prev
+        .resize(sc.prev.len().max(c_len.checked_mul(NUM_STATES).unwrap()), 0);
 
-    let prev = &mut scratch.prev;
-    let needed = c_len.checked_mul(NUM_STATES).expect("POS Viterbi table size overflow");
-    if prev.len() < needed {
-        prev.resize(needed, 0);
-    }
-
-    // Recurse
     for t in 1..c_len {
-        let ch = chars[t].1;
-        let cur_states = data.char_states(ch);
-        next_live.clear();
-
-        let (st, ems) = data.all(cur_states);
+        sc.next_live.clear();
+        let (st, ems) = data.states_for(sc.chars[t].1);
         for (&s, &em) in st.iter().zip(ems) {
             let si = s as usize;
             let trans_from = &data.trans_prob[si];
-            let mut best_prob = MIN_FLOAT;
-            let mut best_prev = 0u8;
-
-            for &pp in &PREV_POS[state_pos(si)] {
-                for &(ps, pv) in &live[bounds[pp] as usize..bounds[pp + 1] as usize] {
+            let (mut best_prob, mut best_prev) = (MIN_FLOAT, 0u8);
+            for &pp in &PREV_POS[si / NUM_TAGS] {
+                for &(ps, pv) in &sc.live[bounds[pp] as usize..bounds[pp + 1] as usize] {
                     let tp = trans_from[(ps as usize) & (HALF_STATES - 1)];
-                    if tp <= MIN_FLOAT {
-                        continue;
-                    }
-                    let prob = pv + tp + em;
-                    if prob > best_prob {
-                        best_prob = prob;
+                    if tp > MIN_FLOAT && pv + tp + em > best_prob {
+                        best_prob = pv + tp + em;
                         best_prev = ps;
                     }
                 }
             }
-
             if best_prob > MIN_FLOAT {
-                prev[t * NUM_STATES + si] = best_prev;
-                next_live.push((s, best_prob));
+                sc.prev[t * NUM_STATES + si] = best_prev;
+                sc.next_live.push((s, best_prob));
             }
         }
-
-        std::mem::swap(live, next_live);
-        if live.is_empty() {
-            emit((chars[0].0, str_end, "x"));
-            return;
+        std::mem::swap(&mut sc.live, &mut sc.next_live);
+        if sc.live.is_empty() {
+            return emit((sc.chars[0].0, str_end, "x"));
         }
-        bounds = pos_bounds(live);
+        bounds = pos_bounds(&sc.live);
     }
 
-    // Terminate: find best E or S state at the last timestep
-    let last_t = c_len - 1;
-    let mut best_prob = MIN_FLOAT;
-    let mut best_state = u16::MAX;
-    for pos in [2, 3] {
-        for &(s, score) in &live[bounds[pos] as usize..bounds[pos + 1] as usize] {
-            if score > best_prob {
-                best_prob = score;
-                best_state = s as u16;
-            }
-        }
-    }
-
-    if best_state == u16::MAX || best_prob <= MIN_FLOAT {
-        emit((chars[0].0, str_end, "x"));
-        return;
-    }
-
-    // Traceback
-    let path = &mut scratch.path;
-    path.clear();
-    path.resize(c_len, 0);
-    path[last_t] = best_state as u8;
+    let Some(best_state) = sc.live[bounds[2] as usize..bounds[4] as usize]
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&(_, sc)| sc > MIN_FLOAT)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(s, _)| s)
+    else {
+        return emit((sc.chars[0].0, str_end, "x"));
+    };
+    sc.path.resize(c_len, 0);
+    sc.path[c_len - 1] = best_state;
     for t in (1..c_len).rev() {
-        let backptr = prev[t * NUM_STATES + path[t] as usize];
-        path[t - 1] = backptr;
+        sc.path[t - 1] = sc.prev[t * NUM_STATES + sc.path[t] as usize];
     }
 
-    // Decode word boundaries
-    let mut word_start = chars[0].0;
-    let mut last_end = None;
-
+    let (mut word_start, mut last_end) = (sc.chars[0].0, 0usize);
     for t in 0..c_len {
-        let s = path[t] as usize;
-        let pos = state_pos(s);
-        match pos {
-            0 => {
-                word_start = chars[t].0;
+        let s = sc.path[t] as usize;
+        let byte_end = sc.chars.get(t + 1).map_or(str_end, |&(o, _)| o);
+        match s / NUM_TAGS {
+            0 => word_start = sc.chars[t].0,
+            2 | 3 => {
+                let start = if s / NUM_TAGS == 2 { word_start } else { sc.chars[t].0 };
+                emit((start, byte_end, data.tags[s % NUM_TAGS]));
+                last_end = byte_end;
             }
-            1 => {}
-            2 => {
-                let byte_end = if t + 1 < c_len { chars[t + 1].0 } else { str_end };
-                let tag = data.tag_str(state_tag(s));
-                emit((word_start, byte_end, tag));
-                last_end = Some(byte_end);
-            }
-            3 => {
-                let byte_end = if t + 1 < c_len { chars[t + 1].0 } else { str_end };
-                let tag = data.tag_str(state_tag(s));
-                emit((chars[t].0, byte_end, tag));
-                last_end = Some(byte_end);
-            }
-            _ => unreachable!(),
+            _ => {}
         }
     }
-
-    match last_end {
-        None => emit((chars[0].0, str_end, "x")),
-        Some(byte_end) if byte_end < str_end => emit((byte_end, str_end, "x")),
-        Some(_) => {}
+    if last_end < str_end {
+        emit((if last_end == 0 { sc.chars[0].0 } else { last_end }, str_end, "x"));
     }
 }
 
-/// Segment and POS-tag a Chinese character string using the compound HMM.
-#[cfg(test)]
-fn cut_with_pos(sentence: &str) -> Vec<(&str, &'static str)> {
-    let mut spans = Vec::new();
-    for_each_span(sentence, |(start, end, tag)| spans.push((&sentence[start..end], tag)));
-    spans
-}
-
-/// Runs the compound HMM over `text` on this thread's scratch and feeds
-/// each decoded span to `emit`, in order.
-fn for_each_span(text: &str, emit: impl FnMut(Span<'static>)) {
-    let data = posseg_data();
-    SCRATCH.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
-        scratch.chars.clear();
-        scratch.chars.extend(text.char_indices());
-        viterbi_posseg(data, &mut scratch, emit);
-        scratch.release_if_huge();
-    });
-}
-
-/// The tag for an OOV word: the tag of the longest span the compound HMM
-/// finds in it (the last such span on ties), or `"x"` for an empty word.
 pub(crate) fn guess_tag(word: &str) -> &'static str {
-    const MAX_CACHED_LEN: usize = 32;
-    const MAX_CACHED_WORDS: usize = 8192;
-
-    if word.len() > MAX_CACHED_LEN {
-        return guess_tag_uncached(word);
-    }
-    TAG_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(&tag) = cache.get(word) {
+    let data = POSSEG.get_or_init(load_posseg_data);
+    TLS.with(|tls| {
+        let mut sc = tls.borrow_mut();
+        if word.len() <= 32
+            && let Some(&tag) = sc.cache.get(word)
+        {
             return tag;
         }
-        let tag = guess_tag_uncached(word);
-        if cache.len() >= MAX_CACHED_WORDS {
-            cache.clear();
+        sc.chars.clear();
+        sc.chars.extend(word.char_indices());
+        let mut best: Option<(usize, &'static str)> = None;
+        viterbi_posseg(data, &mut sc, |(s, e, tag)| {
+            if best.is_none_or(|(bl, _)| e - s >= bl) {
+                best = Some((e - s, tag));
+            }
+        });
+        if sc.prev.capacity() > (4 << 20) {
+            sc.prev = Vec::new();
         }
-        cache.insert(word.into(), tag);
+        let tag = best.map_or("x", |(_, tag)| tag);
+        if word.len() <= 32 {
+            if sc.cache.len() >= 8192 {
+                sc.cache.clear();
+            }
+            sc.cache.insert(word.into(), tag);
+        }
         tag
     })
-}
-
-thread_local! {
-    static TAG_CACHE: RefCell<FxHashMap<Box<str>, &'static str>> = RefCell::new(FxHashMap::default());
-}
-
-fn guess_tag_uncached(word: &str) -> &'static str {
-    let mut best: Option<(usize, &'static str)> = None;
-    for_each_span(word, |(start, end, tag)| {
-        let len = end - start;
-        if best.is_none_or(|(best_len, _)| len >= best_len) {
-            best = Some((len, tag));
-        }
-    });
-    best.map_or("x", |(_, tag)| tag)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use expect_test::expect;
+
+    fn cut_with_pos(s: &str) -> Vec<(&str, &'static str)> {
+        let (data, mut sc, mut out) = (POSSEG.get_or_init(load_posseg_data), TlsState::default(), Vec::new());
+        sc.chars.extend(s.char_indices());
+        viterbi_posseg(data, &mut sc, |(a, b, t)| out.push((&s[a..b], t)));
+        out
+    }
 
     #[test]
     fn test_posseg_basic() {

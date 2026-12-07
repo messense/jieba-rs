@@ -1,20 +1,22 @@
 use c_fixed_string::CFixedStr;
 use jieba_rs::{Jieba, KeywordExtract, TextRank, TfIdf};
-use std::boxed::Box;
+use std::borrow::Cow;
 use std::os::raw::c_char;
 use std::ptr;
+
+type PhantomUnsend = core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>;
 
 #[repr(C)]
 pub struct CJieba {
     jieba: Jieba,
-    _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
+    _marker: PhantomUnsend,
 }
 
 #[repr(C)]
 pub struct CJiebaTFIDF {
     cjieba: *mut CJieba,
     tfidf: TfIdf,
-    _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
+    _marker: PhantomUnsend,
 }
 
 #[repr(C)]
@@ -36,12 +38,12 @@ pub struct CJiebaTokens {
     pub len: usize,
 }
 
-/// Tokenize mode
+/// Tokenize mode.
 #[repr(C)]
 pub enum TokenizeMode {
-    /// Default mode
+    /// Default mode.
     Default = 0,
-    /// Search mode
+    /// Search mode.
     Search = 1,
 }
 
@@ -66,7 +68,7 @@ pub struct CJiebaTags {
     pub len: usize,
 }
 
-/// Represents a string.
+/// Represents an FFI string.
 #[repr(C)]
 pub struct FfiStr {
     pub data: *mut c_char,
@@ -86,10 +88,6 @@ impl Default for FfiStr {
 
 impl FfiStr {
     pub fn from_string(s: String) -> Self {
-        // A boxed str is exactly `len` bytes, so `free` can rebuild it from
-        // the pointer and length alone. `shrink_to_fit` gives no such
-        // guarantee: the allocator may leave spare capacity, and freeing
-        // with a smaller size than was allocated is undefined behaviour.
         let s: Box<str> = s.into_boxed_str();
         let len = s.len();
         Self {
@@ -99,14 +97,18 @@ impl FfiStr {
         }
     }
 
+    /// Free the underlying string if owned, clearing the pointer.
+    ///
     /// # Safety
-    /// Frees the underlying data. After this call, the internal pointer is invalid.
+    /// If `owned` is true, `(data, len)` must have been allocated by `FfiStr::from_string` and not yet freed.
     pub unsafe fn free(&mut self) {
         if self.owned && !self.data.is_null() {
+            // SAFETY: allocated as `Box<str>` of exact length `self.len` in `from_string`.
             unsafe {
-                let slice = ptr::slice_from_raw_parts_mut(self.data as *mut u8, self.len);
-                drop(Box::from_raw(slice as *mut str));
-            }
+                drop(Box::from_raw(
+                    ptr::slice_from_raw_parts_mut(self.data as *mut u8, self.len) as *mut str,
+                ))
+            };
             self.data = ptr::null_mut();
             self.len = 0;
             self.owned = false;
@@ -116,365 +118,357 @@ impl FfiStr {
 
 impl Drop for FfiStr {
     fn drop(&mut self) {
+        // SAFETY: `FfiStr` owns its allocation when `owned` is true.
+        unsafe { self.free() };
+    }
+}
+
+fn box_raw<T>(v: T) -> *mut T {
+    Box::into_raw(Box::new(v))
+}
+
+fn c_box_slice<T, U, B>(
+    items: impl IntoIterator<Item = T>,
+    map: impl FnMut(T) -> U,
+    wrap: impl FnOnce(*mut U, usize) -> B,
+) -> *mut B {
+    let slice: Box<[U]> = items.into_iter().map(map).collect::<Vec<_>>().into_boxed_slice();
+    let len = slice.len();
+    box_raw(wrap(Box::into_raw(slice) as *mut U, len))
+}
+
+/// # Safety
+/// `p` must be null or allocated via `box_raw`.
+unsafe fn free_box<T>(p: *mut T) {
+    if !p.is_null() {
+        // SAFETY: caller guarantees `p` was allocated by `Box::into_raw`.
+        unsafe { drop(Box::from_raw(p)) };
+    }
+}
+
+/// # Safety
+/// `p` must be null or a `Box<B>` from `box_raw` whose slice came from `c_box_slice`.
+unsafe fn free_boxed_slice<B, T>(p: *mut B, parts: impl FnOnce(&B) -> (*mut T, usize)) {
+    if !p.is_null() {
+        // SAFETY: caller guarantees `p` was allocated by `Box::into_raw` and its slice by `c_box_slice`.
         unsafe {
-            self.free();
+            let b = Box::from_raw(p);
+            let (sp, len) = parts(&b);
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(sp, len)));
         }
     }
 }
 
-/// Frees a ffi str.
-///
-/// If the string is marked as not owned then this function does not
-/// do anything.
+/// # Safety
+/// `s` must point to at least `len` readable bytes.
+unsafe fn str_arg<'a>(s: *const c_char, len: usize) -> Cow<'a, str> {
+    // SAFETY: caller guarantees `(s, len)` is valid for reads.
+    String::from_utf8_lossy(unsafe { CFixedStr::from_ptr(s, len) }.as_bytes_full())
+}
+
+fn into_c_words<S: Into<String>>(iter: impl IntoIterator<Item = S>) -> *mut CJiebaWords {
+    c_box_slice(
+        iter,
+        |s| FfiStr::from_string(s.into()),
+        |words, len| CJiebaWords { words, len },
+    )
+}
+
+/// # Safety
+/// `jieba`, `(s, len)`, and `(ap, ap_len)` must be valid.
+unsafe fn extract_kw(
+    jieba: &Jieba,
+    s: *const c_char,
+    len: usize,
+    top_k: usize,
+    ap: *const *const c_char,
+    ap_len: usize,
+    ext: &impl KeywordExtract,
+) -> *mut CJiebaWords {
+    // SAFETY: caller guarantees `(s, len)` and `(ap, ap_len)` are valid for reads.
+    let (s, pos) = unsafe {
+        let pos = if ap_len == 0 || ap.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ap, ap_len)
+                .iter()
+                .map(|&p| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+                .collect()
+        };
+        (str_arg(s, len), pos)
+    };
+    into_c_words(
+        ext.extract_keywords(jieba, &s, top_k, pos)
+            .into_iter()
+            .map(|k| k.keyword),
+    )
+}
+
+/// Free an `FfiStr` if owned.
 ///
 /// # Safety
-/// Used to release strings returned as results of function calls.
+/// `s` must be null or a valid pointer to an `FfiStr`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jieba_str_free(s: *mut FfiStr) {
     if !s.is_null() {
-        unsafe { (*s).free() }
+        // SAFETY: `s` is non-null and valid per caller contract.
+        unsafe { (*s).free() };
     }
 }
 
-/// Hand a result array to C as a pointer and length.
+/// Create a `CJieba` instance with the default dictionary.
 ///
-/// The Vec is turned into a boxed slice first, so the allocation is exactly
-/// `len` elements and `free_slice` can rebuild it from the two values the C
-/// struct keeps. A Vec collected from an iterator often has spare capacity
-/// (`collect` reuses the source allocation when it can), and freeing it as
-/// if its capacity were `len` is undefined behaviour.
-fn leak_slice<T>(v: Vec<T>) -> (*mut T, usize) {
-    let slice: Box<[T]> = v.into_boxed_slice();
-    let len = slice.len();
-    (Box::into_raw(slice) as *mut T, len)
-}
-
-/// Free a result array produced by `leak_slice`, dropping its elements.
-///
-/// # Safety
-/// `ptr` and `len` must be exactly what `leak_slice` returned, and the array
-/// must not have been freed before.
-unsafe fn free_slice<T>(ptr: *mut T, len: usize) {
-    unsafe { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len))) }
-}
-
-/// The allowed-POS list a caller passes as `len` C strings, copied out.
-///
-/// The strings stay the caller's: they are read, never freed.
-///
-/// # Safety
-/// `allowed_pos` must point to `len` valid NUL-terminated strings, or `len`
-/// must be 0.
-unsafe fn allowed_pos_vec(allowed_pos: *const *const c_char, len: usize) -> Vec<String> {
-    if len == 0 || allowed_pos.is_null() {
-        return Vec::new();
-    }
-    let slice: &[*const c_char] = unsafe { std::slice::from_raw_parts(allowed_pos, len) };
-    slice
-        .iter()
-        .map(|&p| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())
-        .collect()
-}
-
-unsafe fn params_unwrap(cjieba_ref: &*mut CJieba, s: *const c_char, len: usize) -> (&Jieba, &CFixedStr) {
-    let jieba = unsafe { &(*(*cjieba_ref)).jieba };
-    let c_str = unsafe { CFixedStr::from_ptr(s, len) };
-    (jieba, c_str)
-}
-
-unsafe fn params_unwrap_mut<'a>(
-    cjieba_ref: *mut CJieba,
-    s: *const c_char,
-    len: usize,
-) -> (&'a mut Jieba, &'a CFixedStr) {
-    let jieba = unsafe { &mut (*cjieba_ref).jieba };
-    let c_str = unsafe { CFixedStr::from_ptr(s, len) };
-    (jieba, c_str)
-}
-
-/// # Safety
-/// Returned value must be freed by `jieba_free()`.
+/// The returned handle must be freed with `jieba_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn jieba_new() -> *mut CJieba {
-    let cjieba = CJieba {
+    box_raw(CJieba {
         jieba: Jieba::new(),
         _marker: Default::default(),
-    };
-    Box::into_raw(Box::new(cjieba))
+    })
 }
 
-/// Returns a Jieba instance with an empty dictionary.
+/// Create a `CJieba` instance with an empty dictionary.
 ///
-/// # Safety
-/// Returned value must be freed by `jieba_free()`.
+/// The returned handle must be freed with `jieba_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn jieba_empty() -> *mut CJieba {
-    let cjieba = CJieba {
+    box_raw(CJieba {
         jieba: Jieba::empty(),
         _marker: Default::default(),
-    };
-    Box::into_raw(Box::new(cjieba))
+    })
 }
 
+/// Free a `CJieba` instance.
+///
 /// # Safety
-/// cjieba is result from `jieba_new()` call.
+/// `c` must be null or returned by `jieba_new` or `jieba_empty`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_free(cjieba: *mut CJieba) {
-    if !cjieba.is_null() {
-        unsafe {
-            drop(Box::from_raw(cjieba));
-        }
-    }
+pub unsafe extern "C" fn jieba_free(c: *mut CJieba) {
+    // SAFETY: allocated by `box_raw` in `jieba_new` or `jieba_empty`.
+    unsafe { free_box(c) };
 }
 
+/// Segment `s`.
+///
+/// The returned result must be freed with `jieba_words_free`.
+///
 /// # Safety
-/// cjieba must be valid object from `jieba_new()`. `sentence` must be `len` or larger.
+/// `c` must be a valid `CJieba` pointer and `(s, len)` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_cut(
-    cjieba: *mut CJieba,
-    sentence: *const c_char,
-    len: usize,
-    hmm: bool,
-) -> *mut CJiebaWords {
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba, sentence, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-    let words = jieba.cut(&s, hmm);
-    let c_words: Vec<FfiStr> = words
-        .into_iter()
-        .map(|x| FfiStr::from_string(x.word.to_string()))
-        .collect();
-    let (words, len) = leak_slice(c_words);
-    Box::into_raw(Box::new(CJiebaWords { words, len }))
+pub unsafe extern "C" fn jieba_cut(c: *mut CJieba, s: *const c_char, len: usize, hmm: bool) -> *mut CJiebaWords {
+    // SAFETY: caller guarantees `c` and `(s, len)` are valid.
+    let (j, s) = unsafe { (&(*c).jieba, str_arg(s, len)) };
+    into_c_words(j.cut(&s, hmm).into_iter().map(|t| t.word))
 }
 
+/// Segment `s` in cut-all mode.
+///
+/// The returned result must be freed with `jieba_words_free`.
+///
 /// # Safety
-/// cjieba must be valid object from `jieba_new()`. `sentence` must be `len` or larger.
+/// `c` must be a valid `CJieba` pointer and `(s, len)` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_cut_all(cjieba: *mut CJieba, sentence: *const c_char, len: usize) -> *mut CJiebaWords {
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba, sentence, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-    let words = (*jieba).cut_all(&s);
-    let c_words: Vec<FfiStr> = words
-        .into_iter()
-        .map(|x| FfiStr::from_string(x.word.to_string()))
-        .collect();
-    let (words, len) = leak_slice(c_words);
-    Box::into_raw(Box::new(CJiebaWords { words, len }))
+pub unsafe extern "C" fn jieba_cut_all(c: *mut CJieba, s: *const c_char, len: usize) -> *mut CJiebaWords {
+    // SAFETY: caller guarantees `c` and `(s, len)` are valid.
+    let (j, s) = unsafe { (&(*c).jieba, str_arg(s, len)) };
+    into_c_words(j.cut_all(&s).into_iter().map(|t| t.word))
 }
 
+/// Segment `s` in search mode.
+///
+/// The returned result must be freed with `jieba_words_free`.
+///
 /// # Safety
-/// cjieba must be valid object from `jieba_new()`. `sentence` must be `len` or larger.
+/// `c` must be a valid `CJieba` pointer and `(s, len)` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jieba_cut_for_search(
-    cjieba: *mut CJieba,
-    sentence: *const c_char,
+    c: *mut CJieba,
+    s: *const c_char,
     len: usize,
     hmm: bool,
 ) -> *mut CJiebaWords {
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba, sentence, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-    let words = (*jieba).cut_for_search(&s, hmm);
-    let c_words: Vec<FfiStr> = words
-        .into_iter()
-        .map(|x| FfiStr::from_string(x.word.to_string()))
-        .collect();
-    let (words, len) = leak_slice(c_words);
-    Box::into_raw(Box::new(CJiebaWords { words, len }))
+    // SAFETY: caller guarantees `c` and `(s, len)` are valid.
+    let (j, s) = unsafe { (&(*c).jieba, str_arg(s, len)) };
+    into_c_words(j.cut_for_search(&s, hmm).into_iter().map(|t| t.word))
 }
 
-/// # Safety
-/// cjieba must be valid object from `jieba_new()` and must outlive the returned CJiebaTFIDF instance.
+/// Create a `CJiebaTFIDF` extractor borrowing `cjieba`.
 ///
-/// Returned value must be freed by `jieba_tfidf_free()`.
+/// `cjieba` must outlive the returned instance, which must be freed with `jieba_tfidf_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn jieba_tfidf_new(cjieba: *mut CJieba) -> *mut CJiebaTFIDF {
-    let cjieba_tfidf = CJiebaTFIDF {
+    box_raw(CJiebaTFIDF {
         cjieba,
-        tfidf: Default::default(),
+        tfidf: TfIdf::default(),
         _marker: Default::default(),
-    };
-    Box::into_raw(Box::new(cjieba_tfidf))
+    })
 }
 
-/// # Safety
-/// cjieba_tfidf is result from `jieba_tfidf_new()` call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_tfidf_free(cjieba_tfidf: *mut CJiebaTFIDF) {
-    if !cjieba_tfidf.is_null() {
-        unsafe {
-            drop(Box::from_raw(cjieba_tfidf));
-        }
-    }
-}
-
-/// # Safety
-/// cjieba_tfidf must be valid object from `jieba_tfidf_new()`. `sentence` must be `len` or larger.
+/// Free a `CJiebaTFIDF` instance.
 ///
-/// Returned value must be freed by `jieba_words_free()`.
+/// # Safety
+/// `c` must be null or returned by `jieba_tfidf_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jieba_tfidf_free(c: *mut CJiebaTFIDF) {
+    // SAFETY: allocated by `box_raw` in `jieba_tfidf_new`.
+    unsafe { free_box(c) };
+}
+
+/// Extract keywords using TF-IDF.
+///
+/// The returned result must be freed with `jieba_words_free`.
+///
+/// # Safety
+/// `c`, `(s, len)`, and `(allowed_pos, allowed_pos_len)` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jieba_tfidf_extract(
-    cjieba_tfidf: *mut CJiebaTFIDF,
-    sentence: *const c_char,
+    c: *mut CJiebaTFIDF,
+    s: *const c_char,
     len: usize,
     top_k: usize,
     allowed_pos: *const *const c_char,
     allowed_pos_len: usize,
 ) -> *mut CJiebaWords {
-    let cjieba_tfidf_ref = unsafe { &(*cjieba_tfidf) };
-    let tfidf = &cjieba_tfidf_ref.tfidf;
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba_tfidf_ref.cjieba, sentence, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-
-    let allowed_pos = unsafe { allowed_pos_vec(allowed_pos, allowed_pos_len) };
-
-    let words = tfidf.extract_keywords(jieba, &s, top_k, allowed_pos);
-    let c_words: Vec<FfiStr> = words.into_iter().map(|x| FfiStr::from_string(x.keyword)).collect();
-    let (words, len) = leak_slice(c_words);
-    Box::into_raw(Box::new(CJiebaWords { words, len }))
-}
-
-/// # Safety
-/// cjieba must be valid object from `jieba_new()`. `sentence` must be `len` or larger.
-/// `allowed_pos` must point to `allowed_pos_len` NUL-terminated strings, which stay owned by
-/// the caller, or `allowed_pos_len` must be 0.
-///
-/// Returned value must be freed by `jieba_words_free()`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_textrank_extract(
-    cjieba: *mut CJieba,
-    sentence: *const c_char,
-    len: usize,
-    top_k: usize,
-    allowed_pos: *const *const c_char,
-    allowed_pos_len: usize,
-) -> *mut CJiebaWords {
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba, sentence, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-
-    let allowed_pos = unsafe { allowed_pos_vec(allowed_pos, allowed_pos_len) };
-
-    let textrank = TextRank::default();
-    let words = textrank.extract_keywords(jieba, &s, top_k, allowed_pos);
-    let c_words: Vec<FfiStr> = words.into_iter().map(|x| FfiStr::from_string(x.keyword)).collect();
-    let (words, len) = leak_slice(c_words);
-    Box::into_raw(Box::new(CJiebaWords { words, len }))
-}
-
-/// # Safety
-/// c_words is result from `jieba_cut()`, `jieba_cut_all()`, `jieba_cut_for_search()`,
-/// `jieba_textrank_extract()` or `jieba_tfidf_extract()` call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_words_free(c_words: *mut CJiebaWords) {
-    if !c_words.is_null() {
-        unsafe {
-            let c_words = Box::from_raw(c_words);
-            free_slice(c_words.words, c_words.len);
-        }
+    // SAFETY: caller guarantees pointers and lengths are valid.
+    unsafe {
+        extract_kw(
+            &(*(*c).cjieba).jieba,
+            s,
+            len,
+            top_k,
+            allowed_pos,
+            allowed_pos_len,
+            &(*c).tfidf,
+        )
     }
 }
 
-/// # Safety
-/// cjieba must be valid object from `jieba_new()`. `sentence` must be `len` or larger.
+/// Extract keywords using TextRank.
 ///
-/// Returned value must be freed by `jieba_tokens_free()`.
+/// The returned result must be freed with `jieba_words_free`.
+///
+/// # Safety
+/// `c`, `(s, len)`, and `(allowed_pos, allowed_pos_len)` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jieba_textrank_extract(
+    c: *mut CJieba,
+    s: *const c_char,
+    len: usize,
+    top_k: usize,
+    allowed_pos: *const *const c_char,
+    allowed_pos_len: usize,
+) -> *mut CJiebaWords {
+    // SAFETY: caller guarantees pointers and lengths are valid.
+    unsafe {
+        extract_kw(
+            &(*c).jieba,
+            s,
+            len,
+            top_k,
+            allowed_pos,
+            allowed_pos_len,
+            &TextRank::default(),
+        )
+    }
+}
+
+/// Free a `CJiebaWords` result.
+///
+/// # Safety
+/// `w` must be null or returned by a words-producing `jieba_*` function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jieba_words_free(w: *mut CJiebaWords) {
+    // SAFETY: `w` is null or allocated by `into_c_words`.
+    unsafe { free_boxed_slice(w, |w| (w.words, w.len)) };
+}
+
+/// Tokenize `s` in `mode`.
+///
+/// The returned result must be freed with `jieba_tokens_free`.
+///
+/// # Safety
+/// `c` must be a valid `CJieba` pointer and `(s, len)` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jieba_tokenize(
-    cjieba: *mut CJieba,
-    sentence: *const c_char,
+    c: *mut CJieba,
+    s: *const c_char,
     len: usize,
     mode: TokenizeMode,
     hmm: bool,
 ) -> *mut CJiebaTokens {
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba, sentence, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-    let tokens = (*jieba).tokenize(&s, mode.into(), hmm);
-    let c_tokens: Vec<CJiebaToken> = tokens
-        .into_iter()
-        .map(|x| CJiebaToken {
-            word: FfiStr::from_string(x.word.to_string()),
+    // SAFETY: caller guarantees `c` and `(s, len)` are valid.
+    let (j, s) = unsafe { (&(*c).jieba, str_arg(s, len)) };
+    c_box_slice(
+        j.tokenize(&s, mode.into(), hmm),
+        |x| CJiebaToken {
+            word: FfiStr::from_string(x.word.into()),
             start: x.start,
             end: x.end,
-        })
-        .collect();
-    let (tokens, len) = leak_slice(c_tokens);
-    Box::into_raw(Box::new(CJiebaTokens { tokens, len }))
+        },
+        |tokens, len| CJiebaTokens { tokens, len },
+    )
 }
 
-/// # Safety
-/// c_tokens is result from `jieba_tokenize()` call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_tokens_free(c_tokens: *mut CJiebaTokens) {
-    if !c_tokens.is_null() {
-        unsafe {
-            let c_tokens = Box::from_raw(c_tokens);
-            free_slice(c_tokens.tokens, c_tokens.len);
-        }
-    }
-}
-
-/// # Safety
-/// cjieba must be valid object from `jieba_new()`. `sentence` must be `len` or larger.
+/// Free a `CJiebaTokens` result.
 ///
-/// Returned value must be freed by `jieba_tags_free()`.
+/// # Safety
+/// `t` must be null or returned by `jieba_tokenize`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_tag(
-    cjieba: *mut CJieba,
-    sentence: *const c_char,
-    len: usize,
-    hmm: bool,
-) -> *mut CJiebaTags {
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba, sentence, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-    let tags = (*jieba).tag(&s, hmm);
-    let c_tags: Vec<CJiebaTag> = tags
-        .into_iter()
-        .map(|x| CJiebaTag {
-            word: FfiStr::from_string(x.word.to_string()),
-            tag: FfiStr::from_string(x.tag.to_string()),
-        })
-        .collect();
-    let (tags, len) = leak_slice(c_tags);
-    Box::into_raw(Box::new(CJiebaTags { tags, len }))
+pub unsafe extern "C" fn jieba_tokens_free(t: *mut CJiebaTokens) {
+    // SAFETY: `t` is null or allocated by `jieba_tokenize`.
+    unsafe { free_boxed_slice(t, |t| (t.tokens, t.len)) };
 }
 
+/// POS-tag `s`.
+///
+/// The returned result must be freed with `jieba_tags_free`.
+///
 /// # Safety
-/// c_tags is result from `jieba_tag()` call.
+/// `c` must be a valid `CJieba` pointer and `(s, len)` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_tags_free(c_tags: *mut CJiebaTags) {
-    if !c_tags.is_null() {
-        unsafe {
-            let c_tags = Box::from_raw(c_tags);
-            free_slice(c_tags.tags, c_tags.len);
-        }
-    }
+pub unsafe extern "C" fn jieba_tag(c: *mut CJieba, s: *const c_char, len: usize, hmm: bool) -> *mut CJiebaTags {
+    // SAFETY: caller guarantees `c` and `(s, len)` are valid.
+    let (j, s) = unsafe { (&(*c).jieba, str_arg(s, len)) };
+    c_box_slice(
+        j.tag(&s, hmm),
+        |x| CJiebaTag {
+            word: FfiStr::from_string(x.word.into()),
+            tag: FfiStr::from_string(x.tag.into()),
+        },
+        |tags, len| CJiebaTags { tags, len },
+    )
 }
 
+/// Free a `CJiebaTags` result.
+///
 /// # Safety
-/// cjieba must be valid object from `jieba_new()`. `word` must be `len` or larger.
+/// `t` must be null or returned by `jieba_tag`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_add_word(cjieba: *mut CJieba, word: *const c_char, len: usize) -> usize {
-    let (jieba, c_str) = unsafe { params_unwrap_mut(cjieba, word, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
-    jieba.add_word(&s, None, None)
+pub unsafe extern "C" fn jieba_tags_free(t: *mut CJiebaTags) {
+    // SAFETY: `t` is null or allocated by `jieba_tag`.
+    unsafe { free_boxed_slice(t, |t| (t.tags, t.len)) };
 }
 
+/// Add `word` to `c`'s dictionary.
+///
 /// # Safety
-/// cjieba must be valid object from `jieba_new()`. `segment` must be `len` or larger.
+/// `c` must be a valid, exclusively accessed `CJieba` pointer and `(word, len)` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jieba_suggest_freq(cjieba: *mut CJieba, segment: *const c_char, len: usize) -> usize {
-    let (jieba, c_str) = unsafe { params_unwrap(&cjieba, segment, len) };
-    // FIXME: remove allocation
-    let s = String::from_utf8_lossy(c_str.as_bytes_full());
+pub unsafe extern "C" fn jieba_add_word(c: *mut CJieba, word: *const c_char, len: usize) -> usize {
+    // SAFETY: caller guarantees exclusive access to `c` and readable `(word, len)`.
+    let (j, s) = unsafe { (&mut (*c).jieba, str_arg(word, len)) };
+    j.add_word(&s, None, None)
+}
 
-    (*jieba).suggest_freq(&s)
+/// Suggest a word frequency for `seg`.
+///
+/// # Safety
+/// `c` must be a valid `CJieba` pointer and `(seg, len)` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jieba_suggest_freq(c: *mut CJieba, seg: *const c_char, len: usize) -> usize {
+    // SAFETY: caller guarantees `c` and `(seg, len)` are valid.
+    let (j, s) = unsafe { (&(*c).jieba, str_arg(seg, len)) };
+    j.suggest_freq(&s)
 }
 
 #[cfg(test)]
