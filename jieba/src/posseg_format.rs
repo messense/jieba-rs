@@ -61,3 +61,22 @@ pub(crate) const fn is_valid_pos_transition(from_pos: usize, to_pos: usize) -> b
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pos_transition_rules_match_prev_pos() {
+        for (to_pos, allowed) in PREV_POS.iter().enumerate() {
+            for from_pos in 0..NUM_POS {
+                assert_eq!(
+                    is_valid_pos_transition(from_pos, to_pos),
+                    allowed.contains(&from_pos),
+                    "mismatch for {from_pos} -> {to_pos}"
+                );
+            }
+        }
+        assert!(!is_valid_pos_transition(POS_B, NUM_POS));
+    }
+}

@@ -35,3 +35,26 @@ impl error::Error for Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io;
+
+    use super::Error;
+
+    #[test]
+    fn test_error_display_and_source() {
+        let io_err = Error::from(io::Error::other("boom"));
+        assert_eq!(io_err.to_string(), "boom");
+        assert!(io_err.source().is_some());
+
+        let dict_err = Error::InvalidDictEntry("bad freq".into());
+        assert_eq!(dict_err.to_string(), "invalid dictionary entry: bad freq");
+        assert!(dict_err.source().is_none());
+
+        let hmm_err = Error::InvalidHmmModel("bad model".into());
+        assert_eq!(hmm_err.to_string(), "invalid HMM model: bad model");
+        assert!(hmm_err.source().is_none());
+    }
+}

@@ -33,6 +33,7 @@ static POSSEG: OnceLock<PossegData> = OnceLock::new();
 /// # Safety
 /// `bytes.as_ptr()` and `*off` must be 4-byte aligned, `align_of::<T>() <= 4`,
 /// and the slice must hold valid native-endian `T`s.
+#[inline(always)]
 unsafe fn take_slice<T>(bytes: &'static [u8], off: &mut usize, len: usize) -> &'static [T] {
     let byte_len = len * std::mem::size_of::<T>();
     let ptr = bytes[*off..*off + byte_len].as_ptr() as *const T;
@@ -70,14 +71,15 @@ pub(crate) fn load_posseg_data() -> PossegData {
     off += (tags_len + 3) & !3;
     assert_eq!(off, bytes.len(), "unexpected trailing bytes in posseg.bin");
 
+    let mut tags = [""; NUM_TAGS];
     let mut cursor = 0usize;
-    let tags = std::array::from_fn(|_| {
+    for slot in &mut tags {
         let len = tags_bytes[cursor] as usize;
-        let s = std::str::from_utf8(&tags_bytes[cursor + 1..cursor + 1 + len])
-            .expect("invalid UTF-8 in posseg.bin tag table");
-        cursor += 1 + len;
-        s
-    });
+        cursor += 1;
+        // SAFETY: `build.rs` builds `posseg.bin` from UTF-8 `posseg.txt` and validates `POSSEG_MAGIC`.
+        *slot = unsafe { std::str::from_utf8_unchecked(&tags_bytes[cursor..cursor + len]) };
+        cursor += len;
+    }
     assert_eq!(cursor, tags_bytes.len(), "corrupt tag table in posseg.bin");
 
     PossegData {
