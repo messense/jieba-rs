@@ -149,6 +149,16 @@ struct Record {
     tag: u32,
 }
 
+/// A dictionary entry that has been parsed but not yet applied to a [`DynamicDict`].
+///
+/// Collected in a first pass by [`Dict::load_dict`] so that a malformed entry
+/// cannot leave the dictionary half-applied.
+struct PendingEntry {
+    word: Box<str>,
+    freq: usize,
+    tag: Box<str>,
+}
+
 #[derive(Clone)]
 pub(crate) struct DynamicDict {
     records: Vec<Record>,
@@ -216,20 +226,29 @@ impl DynamicDict {
         }
     }
 
-    #[inline(always)]
-    fn load_line(&mut self, line: &str, line_no: usize) -> Result<(), Error> {
+    /// Parse one line of a user dictionary into a pending entry.
+    ///
+    /// Parsing is deliberately separated from applying: a malformed line must
+    /// not be able to leave the dictionary half-loaded.
+    #[inline]
+    fn parse_line(line: &str, line_no: usize) -> Result<Option<PendingEntry>, Error> {
         let mut iter = line.split_whitespace();
-        if let Some(word) = iter.next() {
-            let freq = iter.next().map_or(Ok(0), |x| {
-                x.parse().map_err(|e| {
-                    Error::InvalidDictEntry(format!(
-                        "line {line_no} `{line}` frequency {x} is not a valid integer: {e}"
-                    ))
-                })
-            })?;
-            self.load_entry(word, freq, iter.next().unwrap_or(""), true);
-        }
-        Ok(())
+        let Some(word) = iter.next() else {
+            return Ok(None);
+        };
+        let freq = iter.next().map_or(Ok(0), |x| {
+            x.parse::<usize>().map_err(|e| {
+                Error::InvalidDictEntry(format!(
+                    "line {line_no} `{line}` frequency {x} is not a valid integer: {e}"
+                ))
+            })
+        })?;
+        let tag = iter.next().unwrap_or("");
+        Ok(Some(PendingEntry {
+            word: word.into(),
+            freq,
+            tag: tag.into(),
+        }))
     }
 
     #[inline]
@@ -384,14 +403,26 @@ impl Dict {
         d.update_log_total();
     }
 
+    /// Load dictionary entries from `dict`, merging them into the current dictionary.
+    ///
+    /// The load is atomic: every line is parsed before any entry is applied, so
+    /// a malformed line leaves the dictionary exactly as it was.
     pub(crate) fn load_dict<R: BufRead>(&mut self, dict: &mut R) -> Result<(), Error> {
-        let d = self.dynamic_mut();
+        // Phase 1: parse every line, without touching the dictionary.
+        let mut entries: Vec<PendingEntry> = Vec::new();
         let mut buf = String::new();
         let mut line_no = 0;
         while dict.read_line(&mut buf)? > 0 {
             line_no += 1;
-            d.load_line(&buf, line_no)?;
+            if let Some(entry) = DynamicDict::parse_line(&buf, line_no)? {
+                entries.push(entry);
+            }
             buf.clear();
+        }
+        // Phase 2: all lines parsed, apply them to the dictionary.
+        let d = self.dynamic_mut();
+        for entry in &entries {
+            d.load_entry(&entry.word, entry.freq, &entry.tag, true);
         }
         d.finish_load();
         Ok(())
