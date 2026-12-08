@@ -529,7 +529,7 @@ impl Jieba {
             let dict::DynScratch { chars, route } = &mut *scratch;
             dd.calc(chars, route);
             let step_at = |x: usize| (route[x].end - x, route[x].hint);
-            let in_dict = |x, y| dd.trie.get(b.slice(x, y)).is_some();
+            let in_dict = |x, y| dd.contains_live(b.slice(x, y));
             let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
                 emit(
                     Self::make_token(w, base, char_offset, c),
