@@ -1730,6 +1730,47 @@ mod tests {
         assert!(ret.is_err());
     }
 
+    /// A failed `load_dict` must leave the dictionary completely untouched:
+    /// no entry from the successfully parsed prefix may be applied.
+    #[test]
+    fn test_load_dict_failure_leaves_empty_dict_untouched() {
+        let mut jieba = Jieba::empty();
+        let before = jieba.dict.stats();
+        let ret = jieba.load_dict(&mut BufReader::new("foo 100\nbar bad\n".as_bytes()));
+        assert!(ret.is_err());
+        // The first line parsed fine, but the whole load failed, so nothing
+        // may have been applied.
+        assert!(!jieba.has_word("foo"));
+        assert!(!jieba.has_word("bar"));
+        assert_eq!(jieba.dict.stats(), before);
+        // Segmentation must be identical to a dictionary that was never loaded.
+        assert_eq!(jieba.cut("foo bar", false), Jieba::empty().cut("foo bar", false));
+        // A later `add_word` must not panic and must see consistent totals.
+        jieba.add_word("foo", Some(1), None);
+        assert!(jieba.has_word("foo"));
+        assert_eq!(jieba.dict.stats(), (1, 1));
+    }
+
+    /// Same as above, but starting from the default dictionary: the first line
+    /// has a frequency exceeding the default dictionary total, which used to
+    /// underflow the running total in `add_word`.
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_load_dict_failure_leaves_default_dict_untouched() {
+        let mut jieba = Jieba::new();
+        let before = jieba.dict.stats();
+        let userdict = format!("foo {}\nbar bad\n", before.1 * 2);
+        let ret = jieba.load_dict(&mut BufReader::new(userdict.as_bytes()));
+        assert!(ret.is_err());
+        assert!(!jieba.has_word("foo"));
+        assert!(!jieba.has_word("bar"));
+        assert_eq!(jieba.dict.stats(), before);
+        // Must not panic (used to underflow `total` in `add_word`).
+        jieba.add_word("foo", Some(1), None);
+        assert!(jieba.has_word("foo"));
+        assert_eq!(jieba.dict.stats(), (before.0 + 1, before.1 + 1));
+    }
+
     #[test]
     #[cfg(feature = "default-dict")]
     fn test_suggest_freq() {
