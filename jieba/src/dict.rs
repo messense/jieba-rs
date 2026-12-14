@@ -515,7 +515,8 @@ impl Dict {
         });
     }
 
-    /// Emit `(char_start, char_end, byte_start, byte_end)` for every dictionary word inside `b`.
+    /// Emit `(char_start, char_end, byte_start, byte_end)` for every dictionary word inside `b`,
+    /// ordered by non-decreasing `char_start`.
     #[inline(always)]
     pub(crate) fn for_each_prefix_in_block(
         &self,
@@ -531,7 +532,8 @@ impl Dict {
             Dict::Static(sd) => {
                 sd.for_each_prefix_u16(b.chars, |i, e| push(i, e, b.offsets[i] as usize, b.offsets[e] as usize))
             }
-            Dict::Dynamic(dd) => Self::cut_all_dyn_block(dd, b, push),
+            Dict::Dynamic(dd) if !dd.is_empty() => Self::cut_all_dyn_block(dd, b, push),
+            Dict::Dynamic(_) => {}
         }
     }
 
