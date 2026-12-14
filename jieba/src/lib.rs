@@ -600,7 +600,26 @@ impl Jieba {
                     let block_byte_start = b.text.as_ptr() as usize - base;
                     let char_start = char_offset;
                     char_offset += b.chars.len();
+                    let mut covered = 0;
+                    let emit_fallback = |tokens: &mut Vec<Token<'a>>, covered: &mut usize, up_to: usize| {
+                        while *covered < up_to {
+                            let idx = *covered;
+                            let c0 = b.byte_at(idx);
+                            let c1 = b.byte_at(idx + 1);
+                            // SAFETY: `c0..c1` is a valid char-boundary range inside `b.text`.
+                            tokens.push(tok(
+                                unsafe { b.text.get_unchecked(c0..c1) },
+                                char_start + idx,
+                                char_start + idx + 1,
+                                block_byte_start + c0,
+                            ));
+                            *covered = idx + 1;
+                        }
+                    };
                     let mut push = |i: usize, e: usize, r0: usize, r1: usize| {
+                        if covered < i {
+                            emit_fallback(&mut tokens, &mut covered, i);
+                        }
                         // SAFETY: `r0..r1` is a valid char-boundary range inside `b.text`.
                         tokens.push(tok(
                             unsafe { b.text.get_unchecked(r0..r1) },
@@ -608,8 +627,10 @@ impl Jieba {
                             char_start + e,
                             block_byte_start + r0,
                         ));
+                        covered = covered.max(e);
                     };
                     self.dict.for_each_prefix_in_block(&b, &mut push);
+                    emit_fallback(&mut tokens, &mut covered, b.chars.len());
                 }
                 FastBlock::Unmatched(block) => {
                     let bytes = block.as_bytes();
