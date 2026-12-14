@@ -529,7 +529,7 @@ impl Jieba {
             let dict::DynScratch { chars, route } = &mut *scratch;
             dd.calc(chars, route);
             let step_at = |x: usize| (route[x].end - x, route[x].hint);
-            let in_dict = |x, y| dd.trie.get(b.slice(x, y)).is_some();
+            let in_dict = |x, y| dd.contains_live(b.slice(x, y));
             let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
                 emit(
                     Self::make_token(w, base, char_offset, c),
@@ -1826,6 +1826,57 @@ mod tests {
         let tokens = jieba.cut("和尚未龘龘", false);
         let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
         expect![[r#"["和", "尚未", "龘", "龘"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_is_not_present() {
+        let mut jieba = Jieba::new();
+        // A frequency of 0 deletes the word, so it is no longer in the dictionary.
+        jieba.add_word("南京", Some(0), None);
+        assert!(!jieba.has_word("南京"));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_is_not_emitted_by_cut_all() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("南京", Some(0), None);
+        let tokens = jieba.cut_all("南京");
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["南", "京"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_is_not_emitted_as_search_subgram() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("南京", Some(0), None);
+        let tokens = jieba.cut_for_search("南京市", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["京市", "南京市"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_behaves_like_an_oov_word_for_hmm() {
+        let mut jieba = Jieba::new();
+        // A deleted word must not suppress the HMM fallback, so it is segmented
+        // exactly like a word that was never in the dictionary.
+        jieba.add_word("小明", Some(0), None);
+        let tokens = jieba.cut("小明", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["小明"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_cut_without_hmm_is_unchanged() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("南京", Some(0), None);
+        let tokens = jieba.cut("南京", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["南", "京"]"#]].assert_eq(&format!("{:?}", words));
     }
 
     #[test]

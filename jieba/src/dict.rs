@@ -188,6 +188,22 @@ impl DynamicDict {
         self.records.is_empty()
     }
 
+    /// Whether the word with `word_id` is still present, i.e. has a non-zero frequency.
+    ///
+    /// A word added with frequency 0 is treated as deleted, like `del_word` in
+    /// Python jieba. This mirrors how [`DynamicDict::calc`] skips zero-frequency
+    /// words, so every dynamic-dict path agrees on what "present" means.
+    #[inline(always)]
+    pub(crate) fn is_live_id(&self, word_id: i32) -> bool {
+        self.records[word_id as usize].freq > 0
+    }
+
+    /// Whether `word` is present in this dictionary with a non-zero frequency.
+    #[inline(always)]
+    pub(crate) fn contains_live(&self, word: &str) -> bool {
+        self.trie.get(word).is_some_and(|word_id| self.is_live_id(word_id))
+    }
+
     #[inline]
     fn set_freq(&mut self, word_id: usize, freq: usize) {
         self.records[word_id].freq = freq;
@@ -432,7 +448,7 @@ impl Dict {
         match self {
             #[cfg(feature = "default-dict")]
             Dict::Static(s) => s.get_str(word).is_some(),
-            Dict::Dynamic(d) => d.trie.get(word).is_some(),
+            Dict::Dynamic(d) => d.contains_live(word),
         }
     }
 
@@ -491,8 +507,11 @@ impl Dict {
         let mut scratch = take_dyn_scratch();
         scratch.chars.clear();
         scratch.chars.extend(b.text.char_indices().map(|(o, c)| (o as u32, c)));
-        dd.trie.for_each_prefix_at_every_char(&scratch.chars, |i, e, _| {
-            push(i, e, b.byte_at(i), b.byte_at(e));
+        dd.trie.for_each_prefix_at_every_char(&scratch.chars, |i, e, word_id| {
+            // A word with frequency 0 is deleted; it must not be emitted.
+            if dd.is_live_id(word_id) {
+                push(i, e, b.byte_at(i), b.byte_at(e));
+            }
         });
     }
 
@@ -563,7 +582,7 @@ impl Dict {
                 for len in [2, 3] {
                     if n > len {
                         for i in 0..=n - len {
-                            if dd.trie.get(b.slice(x + i, x + i + len)).is_some() {
+                            if dd.contains_live(b.slice(x + i, x + i + len)) {
                                 push_gram(i, len);
                             }
                         }
