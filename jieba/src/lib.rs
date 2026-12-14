@@ -845,6 +845,82 @@ mod tests {
             .assert_eq(&format!("{:?}", words));
     }
 
+    fn token_tuples<'a>(tokens: Vec<super::Token<'a>>) -> Vec<(&'a str, usize, usize, usize, usize)> {
+        tokens
+            .into_iter()
+            .map(|t| (t.word, t.start, t.end, t.byte_start, t.byte_end))
+            .collect()
+    }
+
+    #[test]
+    fn test_cut_all_empty_dict_and_mixed_ascii_cjk() {
+        let empty = Jieba::empty();
+        assert_eq!(
+            token_tuples(empty.cut_all("中国")),
+            vec![("中", 0, 1, 0, 3), ("国", 1, 2, 3, 6)]
+        );
+        assert_eq!(
+            token_tuples(empty.cut_all("abc中国def")),
+            vec![
+                ("abc", 0, 3, 0, 3),
+                ("中", 3, 4, 3, 6),
+                ("国", 4, 5, 6, 9),
+                ("def", 5, 8, 9, 12),
+            ]
+        );
+        assert_eq!(
+            token_tuples(empty.cut_all("abc𦡦中def")),
+            vec![
+                ("abc", 0, 3, 0, 3),
+                ("𦡦", 3, 4, 3, 7),
+                ("中", 4, 5, 7, 10),
+                ("def", 5, 8, 10, 13),
+            ]
+        );
+
+        let mut partial = Jieba::empty();
+        partial.add_word("中国", Some(10), None);
+        assert_eq!(token_tuples(partial.cut_all("中国")), vec![("中国", 0, 2, 0, 6)]);
+        assert_eq!(
+            token_tuples(partial.cut_all("我中国啊")),
+            vec![("我", 0, 1, 0, 3), ("中国", 1, 3, 3, 9), ("啊", 3, 4, 9, 12)]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_all_oov_rare_cjk() {
+        let jieba = Jieba::new();
+        assert_eq!(token_tuples(jieba.cut_all("龘")), vec![("龘", 0, 1, 0, 3)]);
+        assert_eq!(
+            token_tuples(jieba.cut_all("我龘你")),
+            vec![("我", 0, 1, 0, 3), ("龘", 1, 2, 3, 6), ("你", 2, 3, 6, 9)]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut_all("你好𦡦世界")),
+            vec![
+                ("你", 0, 1, 0, 3),
+                ("你好", 0, 2, 0, 6),
+                ("好", 1, 2, 3, 6),
+                ("𦡦", 2, 3, 6, 10),
+                ("世", 3, 4, 10, 13),
+                ("世界", 3, 5, 10, 16),
+                ("界", 4, 5, 13, 16),
+            ]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut_all("abc我龘𦡦你def")),
+            vec![
+                ("abc", 0, 3, 0, 3),
+                ("我", 3, 4, 3, 6),
+                ("龘", 4, 5, 6, 9),
+                ("𦡦", 5, 6, 9, 13),
+                ("你", 6, 7, 13, 16),
+                ("def", 7, 10, 16, 19),
+            ]
+        );
+    }
+
     #[test]
     #[cfg(feature = "default-dict")]
     fn test_cut_no_hmm() {
@@ -1866,6 +1942,30 @@ mod tests {
         let tokens = jieba.cut_all("南京");
         let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
         expect![[r#"["南", "京"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_all_deleted_single_char_word() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("我", Some(0), None);
+        assert_eq!(token_tuples(jieba.cut_all("我")), vec![("我", 0, 1, 0, 3)]);
+        assert_eq!(
+            token_tuples(jieba.cut_all("我们")),
+            vec![("我们", 0, 2, 0, 6), ("们", 1, 2, 3, 6)]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut_all("我来了")),
+            vec![("我", 0, 1, 0, 3), ("来", 1, 2, 3, 6), ("了", 2, 3, 6, 9)]
+        );
+
+        let mut jieba2 = Jieba::new();
+        jieba2.add_word("们", Some(0), None);
+        assert_eq!(
+            token_tuples(jieba2.cut_all("我们")),
+            vec![("我", 0, 1, 0, 3), ("我们", 0, 2, 0, 6)]
+        );
+        assert_eq!(token_tuples(jieba2.cut_all("们")), vec![("们", 0, 1, 0, 3)]);
     }
 
     #[test]
