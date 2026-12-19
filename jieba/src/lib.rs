@@ -375,7 +375,10 @@ impl Jieba {
             .cut(segment, false)
             .iter()
             .fold(0f64, |f, t| f + (self.get_word_freq(t.word, 1) as f64).ln() - logtotal);
-        std::cmp::max((logfreq + logtotal).exp() as usize + 1, self.get_word_freq(segment, 1))
+        std::cmp::max(
+            ((logfreq + logtotal).exp() as usize).saturating_add(1),
+            self.get_word_freq(segment, 1),
+        )
     }
 
     #[inline(always)]
