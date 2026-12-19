@@ -1872,6 +1872,107 @@ mod tests {
     }
 
     #[test]
+    fn test_add_word_overflow_raise_and_lower_freq() {
+        let mut jieba = Jieba::empty();
+        jieba.add_word("alpha", Some(usize::MAX), None);
+        assert_eq!(jieba.dict.stats(), (1, usize::MAX as u128));
+
+        // Lowering an existing word's frequency used to panic in debug on
+        // `d.total + freq - old_freq` even though the total was decreasing.
+        jieba.add_word("alpha", Some(usize::MAX / 2), None);
+        assert_eq!(jieba.dict.stats(), (1, (usize::MAX / 2) as u128));
+
+        // Raising back to `usize::MAX` and adding more words pushes total past
+        // `usize::MAX` without panicking in debug or wrapping in release.
+        jieba.add_word("alpha", Some(usize::MAX), None);
+        assert_eq!(jieba.suggest_freq("alpha"), usize::MAX);
+        assert_eq!(jieba.add_word("alpha", None, None), usize::MAX);
+
+        jieba.add_word("beta", Some(1), None);
+        assert_eq!(jieba.dict.stats(), (2, usize::MAX as u128 + 1));
+
+        jieba.add_word("gamma", Some(usize::MAX), None);
+        assert_eq!(jieba.dict.stats(), (3, usize::MAX as u128 * 2 + 1));
+
+        // Lowering / deleting high-frequency words restores the exact remaining total.
+        jieba.add_word("alpha", Some(0), None);
+        assert_eq!(jieba.dict.stats(), (3, usize::MAX as u128 + 1));
+        jieba.add_word("gamma", Some(0), None);
+        assert_eq!(jieba.dict.stats(), (3, 1));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_add_word_max_freq_on_default_dict() {
+        let mut jieba = Jieba::new();
+        let before = jieba.dict.stats();
+        jieba.add_word("huge_word", Some(usize::MAX), None);
+        assert_eq!(jieba.dict.stats(), (before.0 + 1, before.1 + usize::MAX as u128));
+
+        jieba.add_word("huge_word", Some(10), None);
+        assert_eq!(jieba.dict.stats(), (before.0 + 1, before.1 + 10));
+    }
+
+    /// When total frequency exceeds `usize::MAX`, `total` must not wrap in release
+    /// builds and invert word vs. split-character route probabilities.
+    #[test]
+    fn test_add_word_large_total_preserves_segmentation() {
+        let mut jieba = Jieba::empty();
+        jieba.add_word("甲", Some(20), None);
+        jieba.add_word("乙", Some(20), None);
+        jieba.add_word("甲乙", Some(100), None);
+        jieba.add_word("filler", Some(usize::MAX - 138), None);
+        assert_eq!(jieba.dict.stats(), (4, usize::MAX as u128 + 2));
+
+        let words: Vec<&str> = jieba.cut("甲乙", false).into_iter().map(|t| t.word).collect();
+        assert_eq!(words, vec!["甲乙"]);
+    }
+
+    /// Loading entries whose frequencies sum past `usize::MAX` must neither panic
+    /// in `finish_load` (breaking Phase-2 atomicity) nor wrap `total` in release.
+    #[test]
+    fn test_load_dict_sum_exceeding_usize_max() {
+        let mut jieba = Jieba::empty();
+        let userdict = format!("foo {}\nbar 1\n", usize::MAX);
+        jieba.load_dict(&mut BufReader::new(userdict.as_bytes())).unwrap();
+        assert!(jieba.has_word("foo"));
+        assert!(jieba.has_word("bar"));
+        assert_eq!(jieba.dict.stats(), (2, usize::MAX as u128 + 1));
+
+        // Subsequent updates keep the exact total without underflow or wrap.
+        jieba.add_word("foo", Some(0), None);
+        assert!(!jieba.has_word("foo"));
+        assert_eq!(jieba.dict.stats(), (2, 1));
+    }
+
+    /// An entry whose frequency overflows `usize` must fail in Phase 1 and leave
+    /// the dictionary completely untouched (preserving PR #180 atomicity).
+    #[test]
+    fn test_load_dict_overflow_entry_is_atomic() {
+        let over_usize = usize::MAX as u128 + 1;
+
+        let mut empty = Jieba::empty();
+        let userdict = format!("foo {}\nbar {over_usize}\n", usize::MAX);
+        let ret = empty.load_dict(&mut BufReader::new(userdict.as_bytes()));
+        assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
+        assert!(!empty.has_word("foo"));
+        assert!(!empty.has_word("bar"));
+        assert_eq!(empty.dict.stats(), (0, 0));
+
+        let mut existing = Jieba::empty();
+        existing.add_word("existing", Some(42), None);
+        let before = existing.dict.stats();
+        let userdict = format!("foo {}\nbar 1\nbaz {over_usize}\n", usize::MAX);
+        let ret = existing.load_dict(&mut BufReader::new(userdict.as_bytes()));
+        assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
+        assert!(existing.has_word("existing"));
+        assert!(!existing.has_word("foo"));
+        assert!(!existing.has_word("bar"));
+        assert!(!existing.has_word("baz"));
+        assert_eq!(existing.dict.stats(), before);
+    }
+
+    #[test]
     #[cfg(feature = "default-dict")]
     fn test_suggest_freq() {
         // NOTE: Following behaviors are aligned with original Jieba
