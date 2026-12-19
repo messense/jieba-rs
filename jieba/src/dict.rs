@@ -166,7 +166,9 @@ pub(crate) struct DynamicDict {
     tags: Vec<Box<str>>,
     tag_ids: FxHashMap<Box<str>, u32>,
     pub(crate) trie: CharTrie,
-    total: usize,
+    /// Sum of all record frequencies, stored in `u128` so neither `add_word`
+    /// nor `finish_load` can overflow regardless of individual `usize` frequencies.
+    total: u128,
     log_total: f64,
 }
 
@@ -273,7 +275,7 @@ impl DynamicDict {
     }
 
     fn finish_load(&mut self) {
-        self.total = self.records.iter().map(|n| n.freq).sum();
+        self.total = self.records.iter().map(|n| n.freq as u128).sum();
         self.update_log_total();
     }
 
@@ -364,10 +366,10 @@ impl Dict {
         Dict::Static(Arc::clone(default_static_dict()))
     }
 
-    pub(crate) fn stats(&self) -> (usize, usize) {
+    pub(crate) fn stats(&self) -> (usize, u128) {
         match self {
             #[cfg(feature = "default-dict")]
-            Dict::Static(s) => (s.records_len, s.total),
+            Dict::Static(s) => (s.records_len, s.total as u128),
             Dict::Dynamic(d) => (d.records.len(), d.total),
         }
     }
@@ -409,11 +411,11 @@ impl Dict {
             Some(word_id) => {
                 let old_freq = d.records[word_id as usize].freq;
                 d.set_freq(word_id as usize, freq);
-                d.total = d.total + freq - old_freq;
+                d.total = d.total - old_freq as u128 + freq as u128;
             }
             None => {
                 d.push_record(word, freq, tag);
-                d.total += freq;
+                d.total += freq as u128;
             }
         }
         d.update_log_total();
