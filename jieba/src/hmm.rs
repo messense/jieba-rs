@@ -330,10 +330,25 @@ fn cut_block_with<'a, P: HmmParams>(
         if matched && j - i > 1 {
             // SAFETY: `j - i >= 2` and every char in `b.chars[i..j]` passed `is_hmm_han_u16`.
             unsafe { cut_han_run_u16(b.text, &b.chars[i..j], |k| byte_at(i + k), words, params) };
-        } else if matched || !b.has_ascii {
-            words(&b.text[start..end], j - i);
+        } else if matched {
+            words(&b.text[start..end], 1);
         } else {
-            for_each_skip_part(&b.text[start..end], |part| words(part, char_count(part)));
+            // A non-ASCII char here is a CJK ideograph outside the HMM range
+            // (Ext A, compatibility, non-BMP, U+9FD6..=U+9FFF). Emit each on its own,
+            // as `hmm == false` does, instead of joining it to its neighbours.
+            let mut k = i;
+            while k < j {
+                let mut m = k + 1;
+                if b.chars[k] < 0x80 {
+                    while m < j && b.chars[m] < 0x80 {
+                        m += 1;
+                    }
+                    for_each_skip_part(&b.text[byte_at(k)..byte_at(m)], |part| words(part, char_count(part)));
+                } else {
+                    words(&b.text[byte_at(k)..byte_at(m)], 1);
+                }
+                k = m;
+            }
         }
         i = j;
     }

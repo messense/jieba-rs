@@ -923,6 +923,29 @@ mod tests {
 
     #[test]
     #[cfg(feature = "default-dict")]
+    fn test_cut_hmm_rare_cjk_apart() {
+        // Ideographs outside the HMM range: U+3400, U+9FF0, U+F900, U+26866.
+        let jieba = Jieba::new();
+        for s in ["我㐀𦡦你", "\u{3400}\u{9FF0}\u{F900}", "a-㐀𦡦.b", "_𦡦"] {
+            let hmm: Vec<&str> = jieba.cut(s, true).iter().map(|t| t.word).collect();
+            let no_hmm: Vec<&str> = jieba.cut(s, false).iter().map(|t| t.word).collect();
+            assert_eq!(hmm, no_hmm, "{s}");
+        }
+        assert_eq!(
+            token_tuples(jieba.cut("a-㐀𦡦.b", true)),
+            vec![
+                ("a", 0, 1, 0, 1),
+                ("-", 1, 2, 1, 2),
+                ("㐀", 2, 3, 2, 5),
+                ("𦡦", 3, 4, 5, 9),
+                (".", 4, 5, 9, 10),
+                ("b", 5, 6, 10, 11),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_no_hmm() {
         let jieba = Jieba::new();
         let tokens = jieba.cut("abc网球拍卖会def", false);
