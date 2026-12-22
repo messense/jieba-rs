@@ -308,7 +308,9 @@ impl StaticDict {
             let Some(word) = it.next() else { continue };
             let freq = it
                 .next()
-                .map_or(0usize, |s| s.bytes().fold(0, |a, b| a * 10 + (b - b'0') as usize));
+                .expect("missing frequency in default dict")
+                .bytes()
+                .fold(0, |a, b| a * 10 + (b - b'0') as usize);
             let tag = it.next().unwrap_or("");
             let tag_id = tags.iter().position(|t| &**t == tag).unwrap_or_else(|| {
                 assert!(tags.len() < 63, "StaticDict supports at most 63 distinct POS tags");
