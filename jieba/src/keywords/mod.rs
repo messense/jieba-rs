@@ -214,6 +214,10 @@ impl KeywordExtractConfig {
         if char_len < self.min_keyword_length {
             return false;
         }
+        // The segmenter gives "\r\n" as one token of two characters
+        if !s.is_empty() && s.trim_start().is_empty() {
+            return false;
+        }
         // Main-block CJK ideographs never lowercase to ASCII (unlike e.g. U+212A 'K' -> 'k'),
         // so when every stop word is ASCII, any token starting with a CJK main-block char cannot match.
         let b = s.as_bytes();
@@ -320,6 +324,10 @@ pub trait KeywordExtract {
 #[cfg(test)]
 mod tests {
     use super::KeywordExtractConfig;
+    #[cfg(all(feature = "default-dict", feature = "tfidf", feature = "textrank"))]
+    use super::{KeywordExtract, textrank::TextRank, tfidf::TfIdf};
+    #[cfg(all(feature = "default-dict", feature = "tfidf", feature = "textrank"))]
+    use crate::Jieba;
 
     fn is_kw(c: &KeywordExtractConfig, s: &str) -> bool {
         c.is_keyword_with_len(s, s.chars().count())
@@ -336,6 +344,9 @@ mod tests {
         assert!(!is_kw(&config, "a"));
         assert!(is_kw(&config, "中国"));
         assert!(is_kw(&config, "ab"));
+        // Whitespace, however long.
+        assert!(!is_kw(&config, "\r\n"));
+        assert!(!is_kw(&config, "\u{3000}\u{3000}"));
         // Stop words, as given and in upper or mixed case.
         assert!(!is_kw(&config, "北京"));
         assert!(!is_kw(&config, "the"));
@@ -370,5 +381,18 @@ mod tests {
         assert!(!is_kw(&kelvin_cfg, "o\u{212A}"));
         assert!(!kelvin_cfg.is_keyword_with_len("o\u{212A}", 2));
         assert!(kelvin_cfg.is_keyword_with_len("中国", 2));
+    }
+
+    #[test]
+    #[cfg(all(feature = "default-dict", feature = "tfidf", feature = "textrank"))]
+    fn test_line_ends_are_not_keywords() {
+        let jieba = Jieba::new();
+        let lf = "今天天气很好\n明天天气也很好\n后天天气很好\n";
+        let crlf = lf.replace('\n', "\r\n");
+        for extractor in [&TfIdf::default() as &dyn KeywordExtract, &TextRank::default()] {
+            let keywords = extractor.extract_keywords(&jieba, &crlf, 5, vec![]);
+            assert_eq!(keywords[0].keyword, "天气");
+            assert_eq!(keywords, extractor.extract_keywords(&jieba, lf, 5, vec![]));
+        }
     }
 }
