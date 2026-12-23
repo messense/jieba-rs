@@ -532,4 +532,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_does_not_leak_stale_tag() {
+        let baseline = Jieba::new();
+        let mut mutated = Jieba::new();
+        mutated.add_word("张尧", Some(100), Some("FAKE"));
+        mutated.add_word("张尧", Some(0), None);
+        let cfg = KeywordExtractConfig::builder().use_hmm(true).build();
+        let textrank = TextRank::new(5, cfg);
+        let sentence = "今天张尧和经理讨论北京烤鸭";
+
+        let base_nr = textrank.extract_keywords(&baseline, sentence, 10, vec!["nr".into()]);
+        let mut_nr = textrank.extract_keywords(&mutated, sentence, 10, vec!["nr".into()]);
+        let mut_fake = textrank.extract_keywords(&mutated, sentence, 10, vec!["FAKE".into()]);
+        assert_eq!(mut_nr, base_nr);
+        assert_eq!(mut_nr.len(), 1);
+        assert_eq!(mut_nr[0].keyword, "张尧");
+        assert_eq!(mut_nr[0].tag, "nr");
+        assert!(mut_fake.is_empty());
+    }
 }

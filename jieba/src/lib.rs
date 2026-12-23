@@ -2208,6 +2208,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_hmm_tag_falls_back_to_guess_tag() {
+        let baseline = Jieba::new();
+        let mut mutated = Jieba::new();
+        mutated.add_word("张尧", Some(100), Some("FAKE"));
+        mutated.add_word("张尧", Some(0), None);
+        assert!(!mutated.has_word("张尧"));
+
+        let expected: Vec<(&str, &str)> = baseline
+            .tag("张尧", true)
+            .into_iter()
+            .map(|t| (t.word, t.tag))
+            .collect();
+        let actual: Vec<(&str, &str)> = mutated.tag("张尧", true).into_iter().map(|t| (t.word, t.tag)).collect();
+        assert_eq!(expected, [("张尧", "nr")]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_default_char_tag_falls_back_to_guess_tag() {
+        let empty = Jieba::empty();
+        let mut jieba = Jieba::new();
+        jieba.add_word("啊", Some(0), None);
+        assert!(!jieba.has_word("啊"));
+
+        let expected: Vec<(&str, &str)> = empty.tag("啊", false).into_iter().map(|t| (t.word, t.tag)).collect();
+        let actual: Vec<(&str, &str)> = jieba.tag("啊", false).into_iter().map(|t| (t.word, t.tag)).collect();
+        assert_eq!(expected, [("啊", "y")]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_zero_freq_word_tag_ignores_stale_tag() {
+        let mut jieba = Jieba::empty();
+        jieba.add_word("龘", Some(100), Some("FAKE"));
+        jieba.add_word("龘", Some(0), None);
+        assert!(!jieba.has_word("龘"));
+
+        let empty = Jieba::empty();
+        let expected_tag = empty.tag("龘", false)[0].tag;
+        let tags: Vec<(&str, &str)> = jieba.tag("龘", false).into_iter().map(|t| (t.word, t.tag)).collect();
+        assert_ne!(tags[0].1, "FAKE");
+        assert_eq!(tags, [("龘", expected_tag)]);
+
+        jieba.add_word("foo", Some(100), Some("FAKE"));
+        jieba.add_word("foo", Some(0), None);
+        assert!(!jieba.has_word("foo"));
+        let ascii_tags: Vec<(&str, &str)> = jieba.tag("foo", false).into_iter().map(|t| (t.word, t.tag)).collect();
+        assert_eq!(ascii_tags, [("foo", "eng")]);
+    }
+
+    #[test]
     fn test_cut_dag_no_hmm_against_string_with_sip() {
         let mut jieba = Jieba::empty();
 
