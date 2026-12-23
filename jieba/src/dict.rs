@@ -254,12 +254,15 @@ impl DynamicDict {
         let Some(word) = iter.next() else {
             return Ok(None);
         };
-        let freq = iter.next().map_or(Ok(0), |x| {
-            x.parse::<usize>().map_err(|e| {
-                Error::InvalidDictEntry(format!(
-                    "line {line_no} `{line}` frequency {x} is not a valid integer: {e}"
-                ))
-            })
+        let Some(freq_str) = iter.next() else {
+            return Err(Error::InvalidDictEntry(format!(
+                "line {line_no} `{line}` missing frequency"
+            )));
+        };
+        let freq = freq_str.parse::<usize>().map_err(|e| {
+            Error::InvalidDictEntry(format!(
+                "line {line_no} `{line}` frequency {freq_str} is not a valid integer: {e}"
+            ))
         })?;
         let tag = iter.next().unwrap_or("");
         Ok(Some(PendingEntry {
@@ -295,7 +298,9 @@ impl DynamicDict {
             let Some(word) = iter.next() else { continue };
             let freq = iter
                 .next()
-                .map_or(0, |x| x.parse::<usize>().expect("invalid frequency in default dict"));
+                .expect("missing frequency in default dict")
+                .parse::<usize>()
+                .expect("invalid frequency in default dict");
             let tag = iter.next().unwrap_or("");
             self.load_entry(word, freq, tag, check_duplicates);
         }

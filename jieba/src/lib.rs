@@ -1995,6 +1995,86 @@ mod tests {
         assert_eq!(existing.dict.stats(), before);
     }
 
+    /// A word-only line (omitted frequency) must fail with `InvalidDictEntry`
+    /// rather than defaulting to frequency 0, leaving the dictionary untouched.
+    #[test]
+    fn test_load_dict_word_only_line_is_error_and_atomic() {
+        let mut empty = Jieba::empty();
+        let ret = empty.load_dict(&mut BufReader::new("云计算平台\n".as_bytes()));
+        assert!(
+            matches!(&ret, Err(crate::Error::InvalidDictEntry(msg)) if msg.contains("line 1") && msg.contains("missing frequency"))
+        );
+        assert!(!empty.has_word("云计算平台"));
+        assert_eq!(empty.dict.stats(), (0, 0));
+
+        let ret = Jieba::with_dict(&mut BufReader::new("云计算平台\n".as_bytes()));
+        assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
+
+        // Atomicity: a valid prefix must not be applied when a later line omits frequency.
+        let mut empty = Jieba::empty();
+        let ret = empty.load_dict(&mut BufReader::new("foo 100\nbar\n".as_bytes()));
+        assert!(
+            matches!(&ret, Err(crate::Error::InvalidDictEntry(msg)) if msg.contains("line 2") && msg.contains("missing frequency"))
+        );
+        assert!(!empty.has_word("foo"));
+        assert!(!empty.has_word("bar"));
+        assert_eq!(empty.dict.stats(), (0, 0));
+
+        // Existing word in a dynamic dict must not be deleted by a word-only line.
+        let mut existing = Jieba::empty();
+        existing.add_word("existing", Some(42), None);
+        let before = existing.dict.stats();
+        let ret = existing.load_dict(&mut BufReader::new("foo 100\nexisting\n".as_bytes()));
+        assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
+        assert!(existing.has_word("existing"));
+        assert!(!existing.has_word("foo"));
+        assert_eq!(existing.dict.stats(), before);
+
+        // Blank/whitespace-only lines are still ignored, and explicit freq 0 still works as deletion.
+        let mut jieba = Jieba::empty();
+        jieba
+            .load_dict(&mut BufReader::new("\n   \nfoo 100\n".as_bytes()))
+            .unwrap();
+        assert!(jieba.has_word("foo"));
+        assert_eq!(jieba.dict.stats(), (1, 100));
+
+        jieba.load_dict(&mut BufReader::new("foo 0\n".as_bytes())).unwrap();
+        assert!(!jieba.has_word("foo"));
+        assert_eq!(jieba.dict.stats(), (1, 0));
+    }
+
+    /// On the default dictionary, word-only lines must error without inserting
+    /// zero-frequency entries or silently deleting existing words.
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_load_dict_word_only_line_does_not_delete_default_word() {
+        let mut j = Jieba::new();
+        let before = j.dict.stats();
+        let ret = j.load_dict(&mut BufReader::new("云计算平台\n".as_bytes()));
+        assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
+        assert!(!j.has_word("云计算平台"));
+        let words: Vec<&str> = j.cut("云计算平台", false).into_iter().map(|t| t.word).collect();
+        assert_eq!(words, vec!["云", "计算", "平台"]);
+        assert_eq!(j.dict.stats(), before);
+
+        let mut j2 = Jieba::new();
+        let before2 = j2.dict.stats();
+        let ret = j2.load_dict(&mut BufReader::new("中国\n".as_bytes()));
+        assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
+        assert!(j2.has_word("中国"));
+        let words: Vec<&str> = j2.cut("中国人民", false).into_iter().map(|t| t.word).collect();
+        assert_eq!(words, vec!["中国", "人民"]);
+        assert_eq!(j2.dict.stats(), before2);
+
+        let mut j3 = Jieba::new();
+        let before3 = j3.dict.stats();
+        let ret = j3.load_dict(&mut BufReader::new("云计算平台 100\n中国\n".as_bytes()));
+        assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
+        assert!(!j3.has_word("云计算平台"));
+        assert!(j3.has_word("中国"));
+        assert_eq!(j3.dict.stats(), before3);
+    }
+
     #[test]
     #[cfg(feature = "default-dict")]
     fn test_suggest_freq() {
