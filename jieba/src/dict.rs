@@ -200,10 +200,16 @@ impl DynamicDict {
         self.records[word_id as usize].freq > 0
     }
 
+    /// Look up `word` in this dictionary, returning its id only if its frequency is non-zero.
+    #[inline(always)]
+    fn live_id(&self, word: &str) -> Option<i32> {
+        self.trie.get(word).filter(|&word_id| self.is_live_id(word_id))
+    }
+
     /// Whether `word` is present in this dictionary with a non-zero frequency.
     #[inline(always)]
     pub(crate) fn contains_live(&self, word: &str) -> bool {
-        self.trie.get(word).is_some_and(|word_id| self.is_live_id(word_id))
+        self.live_id(word).is_some()
     }
 
     #[inline]
@@ -499,7 +505,7 @@ impl Dict {
             }
             Dict::Dynamic(dd) => hint
                 .as_raw()
-                .or_else(|| dd.trie.get(word))
+                .or_else(|| dd.live_id(word))
                 .map_or_else(|| fallback(word), |i| &dd.tags[dd.records[i as usize].tag as usize]),
         }
     }
