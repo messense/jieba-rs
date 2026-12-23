@@ -2260,6 +2260,104 @@ mod tests {
         assert_eq!(ascii_tags, [("foo", "eng")]);
     }
 
+    fn tag_pairs<'a>(j: &'a Jieba, s: &'a str) -> Vec<(&'a str, &'a str)> {
+        j.tag(s, false).into_iter().map(|t| (t.word, t.tag)).collect()
+    }
+
+    #[test]
+    fn test_add_word_updates_tag_on_existing_word() {
+        let mut jieba = Jieba::empty();
+        jieba.add_word("量子", Some(10), None);
+        assert_eq!(tag_pairs(&jieba, "量子"), [("量子", "")]);
+
+        // Updating with Some(tag) replaces the stored tag.
+        jieba.add_word("量子", Some(10), Some("n"));
+        assert_eq!(tag_pairs(&jieba, "量子"), [("量子", "n")]);
+
+        // Updating with None preserves the existing tag while updating freq.
+        jieba.add_word("量子", Some(20), None);
+        assert_eq!(jieba.get_word_freq("量子", 0), 20);
+        assert_eq!(tag_pairs(&jieba, "量子"), [("量子", "n")]);
+
+        // Explicitly passing Some("") clears the tag.
+        jieba.add_word("量子", Some(30), Some(""));
+        assert_eq!(jieba.get_word_freq("量子", 0), 30);
+        assert_eq!(tag_pairs(&jieba, "量子"), [("量子", "")]);
+
+        // Deleting (freq=0) and re-adding with a new tag applies the new tag.
+        jieba.add_word("量子", Some(10), Some("n"));
+        jieba.add_word("量子", Some(0), None);
+        jieba.add_word("量子", Some(15), Some("v"));
+        assert_eq!(jieba.get_word_freq("量子", 0), 15);
+        assert_eq!(tag_pairs(&jieba, "量子"), [("量子", "v")]);
+    }
+
+    #[test]
+    fn test_load_dict_updates_tag_on_duplicate_lines() {
+        let mut jieba = Jieba::empty();
+        jieba
+            .load_dict(&mut BufReader::new("量子 10 n\n量子 20 v\n".as_bytes()))
+            .unwrap();
+        assert_eq!(jieba.get_word_freq("量子", 0), 20);
+        assert_eq!(tag_pairs(&jieba, "量子"), [("量子", "v")]);
+
+        let mut jieba2 = Jieba::empty();
+        jieba2
+            .load_dict(&mut BufReader::new("量子 10\n量子 20 v\n".as_bytes()))
+            .unwrap();
+        assert_eq!(jieba2.get_word_freq("量子", 0), 20);
+        assert_eq!(tag_pairs(&jieba2, "量子"), [("量子", "v")]);
+
+        let mut jieba3 = Jieba::empty();
+        jieba3
+            .load_dict(&mut BufReader::new("量子 10 n\n量子 20\n".as_bytes()))
+            .unwrap();
+        assert_eq!(jieba3.get_word_freq("量子", 0), 20);
+        assert_eq!(tag_pairs(&jieba3, "量子"), [("量子", "n")]);
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_add_word_and_load_dict_override_default_dict_tag() {
+        // add_word overrides default-dict tag when Some(tag) is provided.
+        let mut j1 = Jieba::new();
+        assert_eq!(tag_pairs(&j1, "中国"), [("中国", "ns")]);
+        j1.add_word("中国", Some(1000), Some("custom"));
+        assert_eq!(j1.get_word_freq("中国", 0), 1000);
+        assert_eq!(tag_pairs(&j1, "中国"), [("中国", "custom")]);
+
+        // add_word with None preserves default-dict tag.
+        let mut j2 = Jieba::new();
+        j2.add_word("中国", Some(1000), None);
+        assert_eq!(j2.get_word_freq("中国", 0), 1000);
+        assert_eq!(tag_pairs(&j2, "中国"), [("中国", "ns")]);
+
+        // add_word with Some("") explicitly clears default-dict tag.
+        j2.add_word("中国", Some(1000), Some(""));
+        assert_eq!(tag_pairs(&j2, "中国"), [("中国", "")]);
+
+        // load_dict overrides default-dict tag when present.
+        let mut j3 = Jieba::new();
+        j3.load_dict(&mut BufReader::new("中国 1000 custom\n".as_bytes()))
+            .unwrap();
+        assert_eq!(j3.get_word_freq("中国", 0), 1000);
+        assert_eq!(tag_pairs(&j3, "中国"), [("中国", "custom")]);
+
+        // load_dict without tag preserves default-dict tag.
+        let mut j4 = Jieba::new();
+        j4.load_dict(&mut BufReader::new("中国 1000\n".as_bytes())).unwrap();
+        assert_eq!(j4.get_word_freq("中国", 0), 1000);
+        assert_eq!(tag_pairs(&j4, "中国"), [("中国", "ns")]);
+
+        // load_default_dict restores both freq and tag after add_word(..., None).
+        let mut j5 = Jieba::empty();
+        j5.add_word("中国", Some(10), None);
+        assert_eq!(tag_pairs(&j5, "中国"), [("中国", "")]);
+        j5.load_default_dict();
+        assert_eq!(j5.get_word_freq("中国", 0), 129470);
+        assert_eq!(tag_pairs(&j5, "中国"), [("中国", "ns")]);
+    }
+
     #[test]
     fn test_cut_dag_no_hmm_against_string_with_sip() {
         let mut jieba = Jieba::empty();
