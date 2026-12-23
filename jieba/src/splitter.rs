@@ -51,6 +51,14 @@ impl<'t> MatchedBlock<'t, '_> {
         // SAFETY: `byte_at(x)..byte_at(y)` is a valid char-boundary range within `self.text`.
         unsafe { self.text.get_unchecked(self.byte_at(x)..self.byte_at(y)) }
     }
+
+    /// Whether a cut before char `idx` would split an ASCII word or number,
+    /// like the one between `S` and `U` in `小SUV`.
+    #[inline]
+    pub(crate) fn splits_ascii_word(&self, idx: usize) -> bool {
+        let is_alnum = |c: u16| u8::try_from(c).is_ok_and(|c| c.is_ascii_alphanumeric());
+        idx > 0 && idx < self.chars.len() && is_alnum(self.chars[idx - 1]) && is_alnum(self.chars[idx])
+    }
 }
 
 pub(crate) enum FastBlock<'t, 'b> {
