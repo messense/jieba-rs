@@ -350,7 +350,7 @@ impl Jieba {
             return 0;
         }
         let freq = freq.unwrap_or_else(|| self.suggest_freq(word));
-        self.dict.add_word(word, freq, tag.unwrap_or(""));
+        self.dict.add_word(word, freq, tag);
         freq
     }
 

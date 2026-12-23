@@ -156,7 +156,7 @@ struct Record {
 struct PendingEntry {
     word: Box<str>,
     freq: usize,
-    tag: Box<str>,
+    tag: Option<Box<str>>,
 }
 
 #[derive(Clone)]
@@ -219,6 +219,12 @@ impl DynamicDict {
     }
 
     #[inline]
+    fn set_tag(&mut self, word_id: usize, tag: &str) {
+        let tag_id = self.intern_tag(tag);
+        self.records[word_id].tag = tag_id;
+    }
+
+    #[inline]
     fn intern_tag(&mut self, tag: &str) -> u32 {
         if let Some(&id) = self.tag_ids.get(tag) {
             return id;
@@ -239,14 +245,15 @@ impl DynamicDict {
     }
 
     #[inline]
-    fn load_entry(&mut self, word: &str, freq: usize, tag: &str, check_duplicates: bool) {
-        if check_duplicates {
-            match self.trie.get(word) {
-                Some(word_id) => self.set_freq(word_id as usize, freq),
-                None => self.push_record(word, freq, tag),
+    fn load_entry(&mut self, word: &str, freq: usize, tag: Option<&str>, check_duplicates: bool) {
+        if check_duplicates && let Some(word_id) = self.trie.get(word) {
+            let word_id = word_id as usize;
+            self.set_freq(word_id, freq);
+            if let Some(tag) = tag {
+                self.set_tag(word_id, tag);
             }
         } else {
-            self.push_record(word, freq, tag);
+            self.push_record(word, freq, tag.unwrap_or(""));
         }
     }
 
@@ -270,11 +277,11 @@ impl DynamicDict {
                 "line {line_no} `{line}` frequency {freq_str} is not a valid integer: {e}"
             ))
         })?;
-        let tag = iter.next().unwrap_or("");
+        let tag = iter.next().map(Into::into);
         Ok(Some(PendingEntry {
             word: word.into(),
             freq,
-            tag: tag.into(),
+            tag,
         }))
     }
 
@@ -307,7 +314,7 @@ impl DynamicDict {
                 .expect("missing frequency in default dict")
                 .parse::<usize>()
                 .expect("invalid frequency in default dict");
-            let tag = iter.next().unwrap_or("");
+            let tag = iter.next();
             self.load_entry(word, freq, tag, check_duplicates);
         }
         self.finish_load();
@@ -416,16 +423,20 @@ impl Dict {
         *self = Self::empty();
     }
 
-    pub(crate) fn add_word(&mut self, word: &str, freq: usize, tag: &str) {
+    pub(crate) fn add_word(&mut self, word: &str, freq: usize, tag: Option<&str>) {
         let d = self.dynamic_mut();
         match d.trie.get(word) {
             Some(word_id) => {
-                let old_freq = d.records[word_id as usize].freq;
-                d.set_freq(word_id as usize, freq);
+                let word_id = word_id as usize;
+                let old_freq = d.records[word_id].freq;
+                d.set_freq(word_id, freq);
+                if let Some(tag) = tag {
+                    d.set_tag(word_id, tag);
+                }
                 d.total = d.total - old_freq as u128 + freq as u128;
             }
             None => {
-                d.push_record(word, freq, tag);
+                d.push_record(word, freq, tag.unwrap_or(""));
                 d.total += freq as u128;
             }
         }
@@ -451,7 +462,7 @@ impl Dict {
         // Phase 2: all lines parsed, apply them to the dictionary.
         let d = self.dynamic_mut();
         for entry in &entries {
-            d.load_entry(&entry.word, entry.freq, &entry.tag, true);
+            d.load_entry(&entry.word, entry.freq, entry.tag.as_deref(), true);
         }
         d.finish_load();
         Ok(())
