@@ -17,6 +17,7 @@ all-features = true
 [features]
 default = ["default-dict"]
 default-dict = ["dep:include-flate"]
+extra-dict = ["default-dict"]
 tfidf = ["dep:ordered-float", "dep:include-flate"]
 textrank = ["dep:ordered-float"]
 ts-rs = ["dep:ts-rs"]

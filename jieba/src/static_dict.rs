@@ -290,7 +290,7 @@ pub(crate) struct StaticDict {
 static DEFAULT_STATIC_DICT: OnceLock<Arc<StaticDict>> = OnceLock::new();
 
 pub(crate) fn default_static_dict() -> &'static Arc<StaticDict> {
-    DEFAULT_STATIC_DICT.get_or_init(|| Arc::new(StaticDict::from_dict_str(&crate::DEFAULT_DICT)))
+    DEFAULT_STATIC_DICT.get_or_init(|| Arc::new(StaticDict::from_default_dict()))
 }
 
 fn boxed_array<T: Clone + std::fmt::Debug, const N: usize>(val: T) -> Box<[T; N]> {
@@ -298,12 +298,12 @@ fn boxed_array<T: Clone + std::fmt::Debug, const N: usize>(val: T) -> Box<[T; N]
 }
 
 impl StaticDict {
-    pub(crate) fn from_dict_str(dict: &str) -> Self {
+    fn from_default_dict() -> Self {
         let mut tags = Vec::<Box<str>>::with_capacity(64);
         let mut entries = Vec::with_capacity(350_000);
         let mut total = 0usize;
 
-        for line in dict.lines() {
+        for line in crate::default_dicts().flat_map(str::lines) {
             let mut it = line.split_ascii_whitespace();
             let Some(word) = it.next() else { continue };
             let freq = it

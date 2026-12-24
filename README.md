@@ -34,7 +34,8 @@ fn main() {
 
 ## Enabling Additional Features
 
-* `default-dict` feature enables embedded dictionary, this features is enabled by default
+* `default-dict` embeds the dictionary from Python jieba and is enabled by default.
+* `extra-dict` adds contemporary terms such as 云计算 and 运维 to the embedded dictionary. It enables `default-dict` and is off by default.
 * `tfidf` feature enables TF-IDF keywords extractor
 * `textrank` feature enables TextRank keywords extractor
 
