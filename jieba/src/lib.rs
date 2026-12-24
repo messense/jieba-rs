@@ -949,6 +949,51 @@ mod tests {
 
     #[test]
     #[cfg(feature = "default-dict")]
+    fn test_default_dict_compound_boundaries() {
+        let jieba = Jieba::new();
+        for (sentence, expected) in [
+            ("发短视频", vec!["发", "短视频"]),
+            ("缩短视频", vec!["缩短", "视频"]),
+            ("智能体能调用工具", vec!["智能体", "能", "调用", "工具"]),
+            ("智能体温计", vec!["智能", "体温计"]),
+            ("大模型提示词", vec!["大模型", "提示词"]),
+            ("系统提示词库尚未加载", vec!["系统", "提示", "词库", "尚未", "加载"]),
+            ("非遗传承人", vec!["非遗", "传承人"]),
+            ("非遗传因素", vec!["非", "遗传", "因素"]),
+            ("播客网站", vec!["播客", "网站"]),
+            ("直播客服", vec!["直播", "客服"]),
+            ("想吐槽一下", vec!["想", "吐槽", "一下"]),
+            ("成立了电竞社团", vec!["成立", "了", "电竞", "社团"]),
+            ("央企入职培训", vec!["央企", "入职", "培训"]),
+            ("进入职场", vec!["进入", "职场"]),
+            ("移动端应用", vec!["移动端", "应用"]),
+            ("请移动端点", vec!["请", "移动", "端点"]),
+            ("博主打出租车", vec!["博主", "打", "出租车"]),
+            ("碎片化阅读", vec!["碎片化", "阅读"]),
+            ("沉浸式体验", vec!["沉浸式", "体验"]),
+            ("很淡定", vec!["很", "淡定"]),
+            ("常态化管理", vec!["常态化", "管理"]),
+            ("定制化服务", vec!["定制化", "服务"]),
+            ("熊孩子捣乱", vec!["熊孩子", "捣乱"]),
+            ("运维而不是开发", vec!["运维", "而", "不是", "开发"]),
+            ("做运维", vec!["做", "运维"]),
+            ("春运维护交通秩序", vec!["春运", "维护", "交通秩序"]),
+        ] {
+            for hmm in [false, true] {
+                let words: Vec<_> = jieba.cut(sentence, hmm).into_iter().map(|t| t.word).collect();
+                assert_eq!(words, expected, "{sentence}, hmm={hmm}");
+            }
+        }
+
+        // HMM may join 微 and 博, but 博主 must not cross the boundary before 主页.
+        for hmm in [false, true] {
+            let tokens = jieba.cut("微博主页", hmm);
+            assert!(!tokens.iter().any(|t| t.word == "博主"), "微博主页, hmm={hmm}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
     fn test_cut_no_hmm() {
         let jieba = Jieba::new();
         let tokens = jieba.cut("abc网球拍卖会def", false);
@@ -2054,7 +2099,7 @@ mod tests {
         assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
         assert!(!j.has_word("云计算平台"));
         let words: Vec<&str> = j.cut("云计算平台", false).into_iter().map(|t| t.word).collect();
-        assert_eq!(words, vec!["云", "计算", "平台"]);
+        assert_eq!(words, vec!["云计算", "平台"]);
         assert_eq!(j.dict.stats(), before);
 
         let mut j2 = Jieba::new();
