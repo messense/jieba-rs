@@ -2261,6 +2261,34 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_freq_word_is_ignored_by_suggest_freq_custom_dict() {
+        let baseline = Jieba::with_dict(&mut "甲 100\n".as_bytes()).unwrap();
+        let mut mutated = Jieba::with_dict(&mut "甲 100\n乙 100\n".as_bytes()).unwrap();
+        mutated.add_word("乙", Some(0), None);
+        assert!(!mutated.has_word("乙"));
+        assert_eq!(mutated.suggest_freq("乙"), baseline.suggest_freq("乙"));
+        assert_eq!(mutated.suggest_freq("乙"), 2);
+        assert_eq!(mutated.suggest_freq("甲乙"), baseline.suggest_freq("甲乙"));
+        assert_eq!(mutated.suggest_freq("甲乙"), 2);
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_is_ignored_by_suggest_freq() {
+        let baseline = Jieba::new();
+        let mut mutated = Jieba::new();
+        mutated.add_word("龘", Some(100), None);
+        mutated.add_word("龘", Some(0), None);
+        assert!(!mutated.has_word("龘"));
+        assert_eq!(mutated.suggest_freq("龘"), baseline.suggest_freq("龘"));
+        assert_eq!(mutated.suggest_freq("龘"), 2);
+
+        mutated.add_word("出", Some(0), None);
+        assert!(!mutated.has_word("出"));
+        assert_eq!(mutated.suggest_freq("出"), 2);
+    }
+
+    #[test]
     fn test_cut_dag_no_hmm_against_string_with_sip() {
         let mut jieba = Jieba::empty();
 
