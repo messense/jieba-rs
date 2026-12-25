@@ -471,7 +471,7 @@ impl Dict {
             Dict::Static(s) => s
                 .get_str(word)
                 .map_or(default, |(lp, _)| (lp + s.log_total).exp().round() as usize),
-            Dict::Dynamic(d) => d.trie.get(word).map_or(default, |id| d.records[id as usize].freq),
+            Dict::Dynamic(d) => d.live_id(word).map_or(default, |id| d.records[id as usize].freq),
         }
     }
 
