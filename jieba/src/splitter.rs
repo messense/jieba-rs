@@ -51,6 +51,14 @@ impl<'t> MatchedBlock<'t, '_> {
         // SAFETY: `byte_at(x)..byte_at(y)` is a valid char-boundary range within `self.text`.
         unsafe { self.text.get_unchecked(self.byte_at(x)..self.byte_at(y)) }
     }
+
+    /// Whether a cut before char `idx` would split an ASCII word or number,
+    /// like the one between `S` and `U` in `小SUV`.
+    #[inline]
+    pub(crate) fn splits_ascii_word(&self, idx: usize) -> bool {
+        let is_alnum = |c: u16| u8::try_from(c).is_ok_and(|c| c.is_ascii_alphanumeric());
+        idx > 0 && idx < self.chars.len() && is_alnum(self.chars[idx - 1]) && is_alnum(self.chars[idx])
+    }
 }
 
 pub(crate) enum FastBlock<'t, 'b> {
@@ -80,12 +88,12 @@ impl BlockBuf {
 /// # Safety
 /// `bytes` must be valid UTF-8 and `pos < bytes.len()` must be on a char boundary.
 #[inline(always)]
-unsafe fn classify_u16<const INCLUDE_ASCII: bool>(bytes: &[u8], pos: usize) -> (bool, u16, usize) {
+unsafe fn classify_u16(bytes: &[u8], pos: usize) -> (bool, u16, usize) {
     // SAFETY: `bytes` is valid UTF-8 and `pos` is a char boundary, so continuation bytes exist.
     unsafe {
         let b0 = *bytes.get_unchecked(pos);
         if b0 < 0x80 {
-            return (INCLUDE_ASCII && is_ascii_han(b0), b0 as u16, 1);
+            return (is_ascii_han(b0), b0 as u16, 1);
         }
         if b0 < 0xE0 {
             return (false, 0, 2);
@@ -133,12 +141,12 @@ unsafe fn decode_cjk_main_scalar(bytes: &[u8], mut pos: usize, max_end: usize, d
     (pos, written)
 }
 
-pub(crate) struct FastSplitter<'t, const INCLUDE_ASCII: bool> {
+pub(crate) struct FastSplitter<'t> {
     text: &'t str,
     pos: usize,
 }
 
-impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
+impl<'t> FastSplitter<'t> {
     #[inline(always)]
     pub(crate) fn new(text: &'t str) -> Self {
         Self { text, pos: 0 }
@@ -153,12 +161,12 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             return None;
         }
         // SAFETY: `start < len` is on a UTF-8 char boundary.
-        let (first_m, _, first_len) = unsafe { classify_u16::<INCLUDE_ASCII>(bytes, start) };
+        let (first_m, _, first_len) = unsafe { classify_u16(bytes, start) };
         if !first_m {
             let mut end = start + first_len;
             while end < len {
                 // SAFETY: `end < len` advances by whole UTF-8 char lengths.
-                let (m, _, clen) = unsafe { classify_u16::<INCLUDE_ASCII>(bytes, end) };
+                let (m, _, clen) = unsafe { classify_u16(bytes, end) };
                 if m {
                     break;
                 }
@@ -191,8 +199,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
         written += c_adv;
 
         // SAFETY: when `pos < len`, `pos` is on a UTF-8 char boundary.
-        let Some((true, mut cp, mut clen)) = (pos < len).then(|| unsafe { classify_u16::<INCLUDE_ASCII>(bytes, pos) })
-        else {
+        let Some((true, mut cp, mut clen)) = (pos < len).then(|| unsafe { classify_u16(bytes, pos) }) else {
             self.pos = pos;
             // SAFETY: `stack_chars[..written]` was initialized above.
             let chars = unsafe { assume_init_slice(&buf.stack_chars[..written]) };
@@ -229,8 +236,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
             written += 1;
             pos += clen;
             // SAFETY: when `pos < len`, `pos` is on a UTF-8 char boundary.
-            let Some((true, cp2, cl2)) = (pos < len).then(|| unsafe { classify_u16::<INCLUDE_ASCII>(bytes, pos) })
-            else {
+            let Some((true, cp2, cl2)) = (pos < len).then(|| unsafe { classify_u16(bytes, pos) }) else {
                 break;
             };
             if written == BLOCK_STACK_CAP {
@@ -283,7 +289,7 @@ impl<'t, const INCLUDE_ASCII: bool> FastSplitter<'t, INCLUDE_ASCII> {
 
         while pos < bytes.len() {
             // SAFETY: `pos < bytes.len()` is on a UTF-8 char boundary.
-            let (matched, cp, char_len) = unsafe { classify_u16::<INCLUDE_ASCII>(bytes, pos) };
+            let (matched, cp, char_len) = unsafe { classify_u16(bytes, pos) };
             if !matched {
                 break;
             }
@@ -329,7 +335,7 @@ mod tests {
 
         for text in cases {
             let mut buf = BlockBuf::new();
-            let mut sp = FastSplitter::<true>::new(text);
+            let mut sp = FastSplitter::new(text);
             let mut reconstructed = String::new();
             while let Some(fb) = sp.next_block(&mut buf) {
                 match fb {
@@ -348,7 +354,7 @@ mod tests {
         let expected: Vec<u16> = text.chars().map(|c| c as u16).collect();
 
         let mut buf = BlockBuf::new();
-        let mut sp = FastSplitter::<true>::new(&text);
+        let mut sp = FastSplitter::new(&text);
         match sp.next_block(&mut buf) {
             Some(FastBlock::Matched(b)) if b.offsets.is_empty() => {
                 assert_eq!(b.text, text);

@@ -231,6 +231,32 @@ fn tok<'a>(word: &'a str, start: usize, end: usize, byte_start: usize) -> Token<
     }
 }
 
+/// Emit chars `from..to` of a block, which no dictionary word covers: ASCII words and numbers
+/// whole, every other character on its own.
+fn emit_uncovered<'a>(
+    b: &MatchedBlock<'a, '_>,
+    from: usize,
+    to: usize,
+    char_start: usize,
+    block_byte_start: usize,
+    tokens: &mut Vec<Token<'a>>,
+) {
+    let mut x = from;
+    while x < to {
+        let mut y = x + 1;
+        while y < to && b.splits_ascii_word(y) {
+            y += 1;
+        }
+        tokens.push(tok(
+            b.slice(x, y),
+            char_start + x,
+            char_start + y,
+            block_byte_start + b.byte_at(x),
+        ));
+        x = y;
+    }
+}
+
 #[inline(always)]
 fn emit_unmatched<'a>(block: &'a str, base: usize, char_offset: &mut usize, mut emit: impl FnMut(Token<'a>)) {
     let bytes = block.as_bytes();
@@ -267,7 +293,7 @@ fn walk_blocks<'a, E: FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>)>(
     let base = sentence.as_ptr() as usize;
     let mut char_offset = 0;
     let mut buf = BlockBuf::new();
-    let mut splitter = FastSplitter::<true>::new(sentence);
+    let mut splitter = FastSplitter::new(sentence);
     while let Some(fb) = splitter.next_block(&mut buf) {
         match fb {
             FastBlock::Matched(b) => on_matched(&b, base, &mut char_offset, emit),
@@ -589,39 +615,37 @@ impl Jieba {
     }
 
     /// Cut `sentence`, returning all possible dictionary words.
+    ///
+    /// Text that no dictionary word covers is kept too: ASCII words and numbers whole,
+    /// everything else one character at a time.
     pub fn cut_all<'a>(&self, sentence: &'a str) -> Vec<Token<'a>> {
         let base = sentence.as_ptr() as usize;
         let mut char_offset = 0;
         let mut buf = BlockBuf::new();
         let mut tokens = Vec::with_capacity(output_capacity(sentence));
-        let mut splitter = FastSplitter::<false>::new(sentence);
-        let is_skip = |c: u8| !c.is_ascii_alphanumeric() && !matches!(c, b'+' | b'#' | b'\n');
+        // Blocks include ASCII, so that words like `T恤` and `AT&T` can be found.
+        let mut splitter = FastSplitter::new(sentence);
 
         while let Some(fb) = splitter.next_block(&mut buf) {
             match fb {
                 FastBlock::Matched(b) => {
                     let block_byte_start = b.text.as_ptr() as usize - base;
                     let char_start = char_offset;
-                    char_offset += b.chars.len();
+                    let len = b.chars.len();
+                    char_offset += len;
+                    // Most of English text: only the whole block could be a word, and it is one token anyway.
+                    if b.has_ascii && b.text.len() == len && b.text.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                        tokens.push(tok(b.text, char_start, char_offset, block_byte_start));
+                        continue;
+                    }
                     let mut covered = 0;
-                    let emit_fallback = |tokens: &mut Vec<Token<'a>>, covered: &mut usize, up_to: usize| {
-                        while *covered < up_to {
-                            let idx = *covered;
-                            let c0 = b.byte_at(idx);
-                            let c1 = b.byte_at(idx + 1);
-                            // SAFETY: `c0..c1` is a valid char-boundary range inside `b.text`.
-                            tokens.push(tok(
-                                unsafe { b.text.get_unchecked(c0..c1) },
-                                char_start + idx,
-                                char_start + idx + 1,
-                                block_byte_start + c0,
-                            ));
-                            *covered = idx + 1;
+                    self.dict.for_each_prefix_in_block(&b, &mut |i, e, r0, r1| {
+                        // `小S` is a word, but not in `小SUV`.
+                        if b.has_ascii && (b.splits_ascii_word(i) || b.splits_ascii_word(e)) {
+                            return;
                         }
-                    };
-                    let mut push = |i: usize, e: usize, r0: usize, r1: usize| {
                         if covered < i {
-                            emit_fallback(&mut tokens, &mut covered, i);
+                            emit_uncovered(&b, covered, i, char_start, block_byte_start, &mut tokens);
                         }
                         // SAFETY: `r0..r1` is a valid char-boundary range inside `b.text`.
                         tokens.push(tok(
@@ -631,39 +655,13 @@ impl Jieba {
                             block_byte_start + r0,
                         ));
                         covered = covered.max(e);
-                    };
-                    self.dict.for_each_prefix_in_block(&b, &mut push);
-                    emit_fallback(&mut tokens, &mut covered, b.chars.len());
+                    });
+                    if covered < len {
+                        emit_uncovered(&b, covered, len, char_start, block_byte_start, &mut tokens);
+                    }
                 }
                 FastBlock::Unmatched(block) => {
-                    let bytes = block.as_bytes();
-                    let len = block.len();
-                    let block_byte_start = block.as_ptr() as usize - base;
-                    let mut i = 0;
-                    while i < len {
-                        // SAFETY: `i < len` is on a UTF-8 char boundary.
-                        let b0 = unsafe { *bytes.get_unchecked(i) };
-                        let sb = i;
-                        let count = if b0 < 0x80 && !is_skip(b0) {
-                            // SAFETY: loop guards `i < len`.
-                            while i < len && !is_skip(unsafe { *bytes.get_unchecked(i) }) {
-                                i += 1;
-                            }
-                            i - sb
-                        } else {
-                            i += utf8_char_len(b0);
-                            1
-                        };
-                        let start = char_offset;
-                        char_offset = start + count;
-                        // SAFETY: `sb..i` is a valid UTF-8 slice within `block`.
-                        tokens.push(tok(
-                            unsafe { block.get_unchecked(sb..i) },
-                            start,
-                            char_offset,
-                            block_byte_start + sb,
-                        ));
-                    }
+                    emit_unmatched(block, base, &mut char_offset, |t| tokens.push(t));
                 }
             }
         }
@@ -789,8 +787,7 @@ mod tests {
     #[test]
     fn test_split_matches() {
         let mut buf = BlockBuf::new();
-        let mut splitter =
-            FastSplitter::<true>::new("👪 PS: 我觉得开源有一个好处，就是能够敦促自己不断改进 👪，避免敞帚自珍");
+        let mut splitter = FastSplitter::new("👪 PS: 我觉得开源有一个好处，就是能够敦促自己不断改进 👪，避免敞帚自珍");
         while let Some(state) = splitter.next_block(&mut buf) {
             let block = match state {
                 FastBlock::Matched(b) => b.text,
@@ -803,7 +800,7 @@ mod tests {
     #[test]
     fn test_split_matches_against_unicode_sip() {
         let mut buf = BlockBuf::new();
-        let mut splitter = FastSplitter::<true>::new("讥䶯䶰䶱䶲䶳䶴䶵𦡦");
+        let mut splitter = FastSplitter::new("讥䶯䶰䶱䶲䶳䶴䶵𦡦");
         let mut result = Vec::new();
         while let Some(state) = splitter.next_block(&mut buf) {
             result.push(match state {
@@ -820,6 +817,8 @@ mod tests {
         let jieba = Jieba::new();
         let words: Vec<&str> = jieba.cut_all("a！！b").iter().map(|t| t.word).collect();
         assert_eq!(words, vec!["a", "！", "！", "b"]);
+        let words: Vec<&str> = jieba.cut_all("a\n\nb\r\nc").iter().map(|t| t.word).collect();
+        assert_eq!(words, vec!["a", "\n", "\n", "b", "\r\n", "c"]);
     }
 
     #[test]
@@ -888,6 +887,64 @@ mod tests {
             token_tuples(partial.cut_all("我中国啊")),
             vec![("我", 0, 1, 0, 3), ("中国", 1, 3, 3, 9), ("啊", 3, 4, 9, 12)]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_all_words_mixing_ascii_and_cjk() {
+        let mut jieba = Jieba::new();
+        assert_eq!(
+            token_tuples(jieba.cut_all("一件T恤")),
+            vec![
+                ("一", 0, 1, 0, 3),
+                ("一件", 0, 2, 0, 6),
+                ("件", 1, 2, 3, 6),
+                ("T恤", 2, 4, 6, 10),
+                ("恤", 3, 4, 7, 10),
+            ]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut_all("AT&T的IP地址, ok")),
+            vec![
+                ("AT&T", 0, 4, 0, 4),
+                ("的", 4, 5, 4, 7),
+                ("IP地址", 5, 9, 7, 15),
+                ("地", 7, 8, 9, 12),
+                ("地址", 7, 9, 9, 15),
+                ("址", 8, 9, 12, 15),
+                (",", 9, 10, 15, 16),
+                (" ", 10, 11, 16, 17),
+                ("ok", 11, 13, 17, 19),
+            ]
+        );
+
+        jieba.add_word("超敏C反应蛋白", None, None);
+        let tokens = jieba.cut_all("超敏C反应蛋白是什么, java好学吗?,小潘老板都学Python");
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["超", "超敏", "超敏C反应蛋白", "敏", "反", "反应", "应", "蛋", "蛋白", "白", "是", "什", "什么", "么", ",", " ", "java", "好", "好学", "学", "吗", "?", ",", "小", "潘", "老", "老板", "板", "都", "学", "Python"]"#]]
+            .assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    fn test_cut_all_keeps_ascii_words_and_numbers_whole() {
+        let mut jieba = Jieba::empty();
+        for word in ["T恤", "小S", "1号店", "ai"] {
+            jieba.add_word(word, Some(10), None);
+        }
+        for (sentence, expected) in [
+            ("小SUV", vec!["小", "SUV"]),
+            ("小S", vec!["小S"]),
+            ("11号店", vec!["11", "号", "店"]),
+            ("ABCT恤", vec!["ABCT", "恤"]),
+            ("裤+T恤", vec!["裤", "+", "T恤"]),
+            ("shirt+T恤", vec!["shirt", "+", "T恤"]),
+            ("1+1号店", vec!["1", "+", "1号店"]),
+            ("email ai", vec!["email", " ", "ai"]),
+        ] {
+            let tokens = jieba.cut_all(sentence);
+            let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+            assert_eq!(words, expected, "{sentence}");
+        }
     }
 
     #[test]
