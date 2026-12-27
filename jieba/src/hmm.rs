@@ -620,4 +620,58 @@ mod tests {
         assert!(!legacy::EMIT_INDEX.is_empty());
         assert!(!legacy::EMIT_PROBS.is_empty());
     }
+
+    #[test]
+    fn test_hmm_cut_splits_ascii_symbol_runs() {
+        let cases = [
+            ("+#&", vec!["+", "#", "&"]),
+            ("---", vec!["-", "-", "-"]),
+            ("abc+#&def", vec!["abc", "+", "#", "&", "def"]),
+            ("a---b", vec!["a", "-", "-", "-", "b"]),
+            ("foo--bar", vec!["foo", "-", "-", "bar"]),
+            ("50%%", vec!["50%", "%"]),
+        ];
+        for (input, expected) in cases {
+            let mut words = Vec::new();
+            cut(input, &mut words);
+            assert_eq!(words, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_custom_hmm_model_runs_on_non_builtin_cjk_chars() {
+        use std::io::BufReader;
+
+        use super::HmmModel;
+
+        // Force BE pairs on 中 (U+4E2D), 䶯 (U+4DAF, Ext A), 鿖 (U+9FD6, > U+9FD5), and 豈 (U+F900, Compat).
+        let model_data = "\
+0.0 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 0.0 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+中:0.0,䶯:0.0,鿖:0.0,豈:0.0
+中:0.0,䶯:0.0,鿖:0.0,豈:0.0
+中:-3.14e100,䶯:-3.14e100,鿖:-3.14e100,豈:-3.14e100
+中:-3.14e100,䶯:-3.14e100,鿖:-3.14e100,豈:-3.14e100
+";
+        let model = HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap();
+        for (input, expected) in [
+            ("中中", vec!["中中"]),
+            ("䶯䶯", vec!["䶯䶯"]),
+            ("鿖鿖", vec!["鿖鿖"]),
+            ("豈豈", vec!["豈豈"]),
+            ("中䶯", vec!["中䶯"]),
+            ("䶯鿖", vec!["䶯鿖"]),
+            ("中䶯鿖中", vec!["中䶯", "鿖中"]),
+            // Characters absent from both the builtin range and the custom model stay separate.
+            ("䶯䶰", vec!["䶯", "䶰"]),
+            ("䶰䶱", vec!["䶰", "䶱"]),
+        ] {
+            let mut words = Vec::new();
+            cut_with(input, &mut words, &model);
+            assert_eq!(words, expected, "{input}");
+        }
+    }
 }
