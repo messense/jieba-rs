@@ -686,10 +686,13 @@ impl Jieba {
     #[inline(never)]
     fn emit_search_token<'a>(&self, token: Token<'a>, pos: MatchedPos<'a, '_>, out: &mut Vec<Token<'a>>) {
         let MatchedPos { block: b, char_idx: x } = pos;
-        if b.has_ascii && token.word.as_bytes().iter().any(|&c| is_skip_connector(c)) {
+        let word_bytes = token.word.as_bytes();
+        let has_connector = b.has_ascii && word_bytes.iter().any(|&c| is_skip_connector(c));
+        let is_search_part = |s: &str| s.len() >= 2 && s.bytes().any(|c| c.is_ascii_alphabetic());
+        if has_connector {
             let mut off = 0;
             for part in token.word.split(['.', '_', '-']) {
-                if part.len() >= 2 && part.bytes().any(|c| c.is_ascii_alphabetic()) {
+                if is_search_part(part) {
                     let s = token.start + char_count(&token.word[..off]);
                     out.push(tok(part, s, s + char_count(part), token.byte_start + off));
                 }
@@ -703,8 +706,22 @@ impl Jieba {
         }
         let mut push_gram = |i: usize, len: usize| {
             let gram = b.slice(x + i, x + i + len);
-            let bs = token.byte_start + (gram.as_ptr() as usize - token.word.as_ptr() as usize);
-            out.push(tok(gram, token.start + i, token.start + i + len, bs));
+            let rel_start = gram.as_ptr() as usize - token.word.as_ptr() as usize;
+            // Skip subgrams that coincide with a connector-separated part already emitted above.
+            if has_connector {
+                let rel_end = rel_start + gram.len();
+                let left_ok = rel_start == 0 || is_skip_connector(word_bytes[rel_start - 1]);
+                let right_ok = rel_end == word_bytes.len() || is_skip_connector(word_bytes[rel_end]);
+                if left_ok && right_ok && is_search_part(gram) && !gram.bytes().any(is_skip_connector) {
+                    return;
+                }
+            }
+            out.push(tok(
+                gram,
+                token.start + i,
+                token.start + i + len,
+                token.byte_start + rel_start,
+            ));
         };
         self.dict.for_each_search_subgram(b, x, n, &mut push_gram);
         out.push(token);
@@ -1240,6 +1257,140 @@ mod tests {
                 .collect::<String>(),
             "WES"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_for_search_no_duplicate_connector_subwords_default_dict() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("C++-11", Some(100), None);
+        jieba.add_word("C++-C#", Some(100), None);
+        for hmm in [false, true] {
+            let cpp11: Vec<(&str, usize, usize, usize, usize)> = jieba
+                .cut_for_search("C++-11", hmm)
+                .into_iter()
+                .map(|t| (t.word, t.start, t.end, t.byte_start, t.byte_end))
+                .collect();
+            assert_eq!(cpp11, vec![("C++", 0, 3, 0, 3), ("C++-11", 0, 6, 0, 6)], "hmm={hmm}");
+
+            let cpp_cs: Vec<(&str, usize, usize, usize, usize)> = jieba
+                .cut_for_search("C++-C#", hmm)
+                .into_iter()
+                .map(|t| (t.word, t.start, t.end, t.byte_start, t.byte_end))
+                .collect();
+            assert_eq!(
+                cpp_cs,
+                vec![("C++", 0, 3, 0, 3), ("C#", 4, 6, 4, 6), ("C++-C#", 0, 6, 0, 6)],
+                "hmm={hmm}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cut_for_search_no_duplicate_connector_subwords_custom_dict() {
+        let mut jieba = Jieba::empty();
+        jieba.add_word("ai", Some(100), None);
+        jieba.add_word("ai-agent", Some(100), None);
+        jieba.add_word("ai-ai", Some(100), None);
+        jieba.add_word("12", Some(100), None);
+        jieba.add_word("ai-12", Some(100), None);
+        jieba.add_word("中a", Some(100), None);
+        jieba.add_word("中a-bc", Some(100), None);
+        jieba.add_word("we", Some(100), None);
+        jieba.add_word("well-known", Some(100), None);
+        jieba.add_word("a-b", Some(100), None);
+        jieba.add_word("b-c", Some(100), None);
+        jieba.add_word("a-b-c", Some(100), None);
+        jieba.add_word("go", Some(100), None);
+        jieba.add_word("py", Some(100), None);
+        jieba.add_word("rs", Some(100), None);
+        jieba.add_word("ai.go_py-rs", Some(100), None);
+        jieba.add_word("ab", Some(100), None);
+        jieba.add_word("ab.cd_ef-ab.cd_ef", Some(100), None);
+
+        fn spans<'a>(jieba: &Jieba, sentence: &'a str, hmm: bool) -> Vec<(&'a str, usize, usize, usize, usize)> {
+            jieba
+                .cut_for_search(sentence, hmm)
+                .into_iter()
+                .map(|t| (t.word, t.start, t.end, t.byte_start, t.byte_end))
+                .collect()
+        }
+
+        for hmm in [false, true] {
+            // Exact reproducer from custom dict: "ai" must appear once.
+            assert_eq!(
+                spans(&jieba, "ai-agent", hmm),
+                vec![("ai", 0, 2, 0, 2), ("agent", 3, 8, 3, 8), ("ai-agent", 0, 8, 0, 8)],
+                "ai-agent hmm={hmm}"
+            );
+            // Same word at distinct offsets must keep both occurrences once each.
+            assert_eq!(
+                spans(&jieba, "ai-ai", hmm),
+                vec![("ai", 0, 2, 0, 2), ("ai", 3, 5, 3, 5), ("ai-ai", 0, 5, 0, 5)],
+                "ai-ai hmm={hmm}"
+            );
+            // Purely numeric dict part is skipped by connector split, so subgram still emits it once.
+            assert_eq!(
+                spans(&jieba, "ai-12", hmm),
+                vec![("ai", 0, 2, 0, 2), ("12", 3, 5, 3, 5), ("ai-12", 0, 5, 0, 5)],
+                "ai-12 hmm={hmm}"
+            );
+            // Multi-byte UTF-8 mixed with ASCII alpha and connector; "中a" is not duplicated,
+            // while the distinct connector-containing subgram "a-b" is retained.
+            assert_eq!(
+                spans(&jieba, "中a-bc", hmm),
+                vec![
+                    ("中a", 0, 2, 0, 4),
+                    ("bc", 3, 5, 5, 7),
+                    ("a-b", 1, 4, 3, 6),
+                    ("中a-bc", 0, 5, 0, 7),
+                ],
+                "中a-bc hmm={hmm}"
+            );
+            // Proper 2-char subgram inside a longer part is retained.
+            assert_eq!(
+                spans(&jieba, "well-known", hmm),
+                vec![
+                    ("well", 0, 4, 0, 4),
+                    ("known", 5, 10, 5, 10),
+                    ("we", 0, 2, 0, 2),
+                    ("well-known", 0, 10, 0, 10),
+                ],
+                "well-known hmm={hmm}"
+            );
+            // 3-char subgrams containing connectors are retained once.
+            assert_eq!(
+                spans(&jieba, "a-b-c", hmm),
+                vec![("a-b", 0, 3, 0, 3), ("b-c", 2, 5, 2, 5), ("a-b-c", 0, 5, 0, 5)],
+                "a-b-c hmm={hmm}"
+            );
+            // Mixed connectors ('.', '_', '-').
+            assert_eq!(
+                spans(&jieba, "ai.go_py-rs", hmm),
+                vec![
+                    ("ai", 0, 2, 0, 2),
+                    ("go", 3, 5, 3, 5),
+                    ("py", 6, 8, 6, 8),
+                    ("rs", 9, 11, 9, 11),
+                    ("ai.go_py-rs", 0, 11, 0, 11),
+                ],
+                "ai.go_py-rs hmm={hmm}"
+            );
+            // Repeated part across a longer token with multiple connectors.
+            assert_eq!(
+                spans(&jieba, "ab.cd_ef-ab.cd_ef", hmm),
+                vec![
+                    ("ab", 0, 2, 0, 2),
+                    ("cd", 3, 5, 3, 5),
+                    ("ef", 6, 8, 6, 8),
+                    ("ab", 9, 11, 9, 11),
+                    ("cd", 12, 14, 12, 14),
+                    ("ef", 15, 17, 15, 17),
+                    ("ab.cd_ef-ab.cd_ef", 0, 17, 0, 17),
+                ],
+                "ab.cd_ef-ab.cd_ef hmm={hmm}"
+            );
+        }
     }
 
     #[test]
