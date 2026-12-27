@@ -1074,49 +1074,21 @@ mod tests {
             .collect();
 
         let mut prev_word = "";
-        for (idx, line) in crate::EXTRA_DICT.lines().enumerate() {
-            let line_no = idx + 1;
-            let mut parts = line.split_ascii_whitespace();
-            let word = parts
-                .next()
-                .unwrap_or_else(|| panic!("extra_dict.txt:{line_no} is empty"));
-            let freq_str = parts
-                .next()
-                .unwrap_or_else(|| panic!("extra_dict.txt:{line_no} `{word}` missing frequency"));
-            let tag = parts
-                .next()
-                .unwrap_or_else(|| panic!("extra_dict.txt:{line_no} `{word}` missing POS tag"));
-            assert!(
-                parts.next().is_none(),
-                "extra_dict.txt:{line_no} `{line}` has unexpected trailing fields"
-            );
-            assert!(
-                freq_str.bytes().all(|b| b.is_ascii_digit()),
-                "extra_dict.txt:{line_no} `{word}` frequency `{freq_str}` must be ASCII digits"
-            );
-            let freq: u32 = freq_str
-                .parse()
-                .unwrap_or_else(|e| panic!("extra_dict.txt:{line_no} `{word}` invalid u32 frequency: {e}"));
-            assert!(freq > 0, "extra_dict.txt:{line_no} `{word}` frequency must be > 0");
-            assert!(
-                !tag.is_empty(),
-                "extra_dict.txt:{line_no} `{word}` POS tag must not be empty"
-            );
+        for line in crate::EXTRA_DICT.lines() {
+            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+            assert_eq!(parts.len(), 3, "{line}");
+            let [word, freq_str, tag] = [parts[0], parts[1], parts[2]];
+            assert!(freq_str.bytes().all(|b| b.is_ascii_digit()), "{line}");
+            let freq: u32 = freq_str.parse().expect("valid u32 frequency");
+            assert!(freq > 0 && !tag.is_empty(), "{line}");
             assert!(
                 word.chars().all(|c| u16::try_from(c as u32).is_ok()) && word.chars().count() <= usize::from(u8::MAX),
-                "extra_dict.txt:{line_no} `{word}` exceeds StaticDict BMP/length bounds"
+                "{line}"
             );
-            assert!(
-                prev_word < word,
-                "extra_dict.txt:{line_no} `{word}` is not strictly sorted after `{prev_word}`"
-            );
-            assert!(
-                !default_words.contains(word),
-                "extra_dict.txt:{line_no} `{word}` duplicates an entry already in dict.txt"
-            );
+            assert!(prev_word < word && !default_words.contains(word), "{line}");
             prev_word = word;
         }
-        assert!(!prev_word.is_empty(), "extra_dict.txt must not be empty");
+        assert!(!prev_word.is_empty());
     }
 
     #[test]
