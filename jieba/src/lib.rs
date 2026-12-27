@@ -124,12 +124,15 @@ pub fn __bench_load_posseg_data() -> impl Sized {
 #[cfg(feature = "default-dict")]
 include_flate::flate!(static DEFAULT_DICT: str from "src/data/dict.txt" with zstd);
 
+#[cfg(feature = "extra-dict")]
+static EXTRA_DICT: &str = include_str!("data/extra_dict.txt");
+
 #[cfg(feature = "default-dict")]
 fn default_dicts() -> impl Iterator<Item = &'static str> {
     [
         DEFAULT_DICT.as_str(),
         #[cfg(feature = "extra-dict")]
-        include_str!("data/extra_dict.txt"),
+        EXTRA_DICT,
     ]
     .into_iter()
 }
@@ -1060,6 +1063,60 @@ mod tests {
             let tokens = jieba.cut("微博主页", hmm);
             assert!(!tokens.iter().any(|t| t.word == "博主"), "微博主页, hmm={hmm}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "extra-dict")]
+    fn test_extra_dict_entries_are_disjoint_and_well_formed() {
+        let default_words: rustc_hash::FxHashSet<&str> = crate::DEFAULT_DICT
+            .lines()
+            .filter_map(|line| line.split_ascii_whitespace().next())
+            .collect();
+
+        let mut prev_word = "";
+        for (idx, line) in crate::EXTRA_DICT.lines().enumerate() {
+            let line_no = idx + 1;
+            let mut parts = line.split_ascii_whitespace();
+            let word = parts
+                .next()
+                .unwrap_or_else(|| panic!("extra_dict.txt:{line_no} is empty"));
+            let freq_str = parts
+                .next()
+                .unwrap_or_else(|| panic!("extra_dict.txt:{line_no} `{word}` missing frequency"));
+            let tag = parts
+                .next()
+                .unwrap_or_else(|| panic!("extra_dict.txt:{line_no} `{word}` missing POS tag"));
+            assert!(
+                parts.next().is_none(),
+                "extra_dict.txt:{line_no} `{line}` has unexpected trailing fields"
+            );
+            assert!(
+                freq_str.bytes().all(|b| b.is_ascii_digit()),
+                "extra_dict.txt:{line_no} `{word}` frequency `{freq_str}` must be ASCII digits"
+            );
+            let freq: u32 = freq_str
+                .parse()
+                .unwrap_or_else(|e| panic!("extra_dict.txt:{line_no} `{word}` invalid u32 frequency: {e}"));
+            assert!(freq > 0, "extra_dict.txt:{line_no} `{word}` frequency must be > 0");
+            assert!(
+                !tag.is_empty(),
+                "extra_dict.txt:{line_no} `{word}` POS tag must not be empty"
+            );
+            assert!(
+                word.chars().all(|c| u16::try_from(c as u32).is_ok()) && word.chars().count() <= usize::from(u8::MAX),
+                "extra_dict.txt:{line_no} `{word}` exceeds StaticDict BMP/length bounds"
+            );
+            assert!(
+                prev_word < word,
+                "extra_dict.txt:{line_no} `{word}` is not strictly sorted after `{prev_word}`"
+            );
+            assert!(
+                !default_words.contains(word),
+                "extra_dict.txt:{line_no} `{word}` duplicates an entry already in dict.txt"
+            );
+            prev_word = word;
+        }
+        assert!(!prev_word.is_empty(), "extra_dict.txt must not be empty");
     }
 
     #[test]
