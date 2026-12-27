@@ -2621,6 +2621,46 @@ mod tests {
     }
 
     #[test]
+    fn test_cut_with_custom_hmm_model_ascii_stays_on_skip_path() {
+        use crate::hmm::HmmModel;
+
+        // Corpus-trained models commonly contain ASCII letters, digits, and connectors in
+        // `emit_probs`. Force BE pairs (with S fallback) so routing ASCII through Viterbi
+        // would shred `1.2.3`, `50%`, and `well-known` and merge them with adjacent CJK.
+        let model_data = "\
+0.0 -3.14e100 -3.14e100 -1.0
+-3.14e100 0.0 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+中:0.0,1:0.0,2:0.0,3:0.0,5:0.0,0:0.0,w:0.0,e:0.0,l:0.0,k:0.0,n:0.0,o:0.0,.:0.0,-:0.0,%:0.0
+中:0.0,1:0.0,2:0.0,3:0.0,5:0.0,0:0.0,w:0.0,e:0.0,l:0.0,k:0.0,n:0.0,o:0.0,.:0.0,-:0.0,%:0.0
+中:-3.14e100,1:-3.14e100,2:-3.14e100,3:-3.14e100,5:-3.14e100,0:-3.14e100,w:-3.14e100,e:-3.14e100,l:-3.14e100,k:-3.14e100,n:-3.14e100,o:-3.14e100,.:-3.14e100,-:-3.14e100,%:-3.14e100
+中:-1.0,1:-1.0,2:-1.0,3:-1.0,5:-1.0,0:-1.0,w:-1.0,e:-1.0,l:-1.0,k:-1.0,n:-1.0,o:-1.0,.:-1.0,-:-1.0,%:-1.0
+";
+        let mut jieba = Jieba::empty();
+        jieba.set_hmm_model(HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap());
+
+        assert_eq!(token_tuples(jieba.cut("1.2.3", true)), vec![("1.2.3", 0, 5, 0, 5)]);
+        assert_eq!(token_tuples(jieba.cut("50%", true)), vec![("50%", 0, 3, 0, 3)]);
+        assert_eq!(
+            token_tuples(jieba.cut("well-known", true)),
+            vec![("well-known", 0, 10, 0, 10)]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut("中1.2.3中50%well-known中中", true)),
+            vec![
+                ("中", 0, 1, 0, 3),
+                ("1.2.3", 1, 6, 3, 8),
+                ("中", 6, 7, 8, 11),
+                ("50%", 7, 10, 11, 14),
+                ("well-known", 10, 20, 14, 24),
+                ("中中", 20, 22, 24, 30),
+            ]
+        );
+    }
+
+    #[test]
     #[cfg(feature = "default-dict")]
     fn test_static_vs_dynamic_equivalence_edge_cases() {
         let static_jieba = Jieba::new();

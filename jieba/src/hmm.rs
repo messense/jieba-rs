@@ -395,7 +395,7 @@ pub struct HmmModel {
 impl HmmParams for HmmModel {
     #[inline(always)]
     fn is_hmm_char(&self, ch: u16) -> bool {
-        is_hmm_han_u16(ch) || self.emit_probs.contains_key(&ch)
+        is_hmm_han_u16(ch) || (ch >= 0x80 && self.emit_probs.contains_key(&ch))
     }
 
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
@@ -668,6 +668,63 @@ mod tests {
             // Characters absent from both the builtin range and the custom model stay separate.
             ("䶯䶰", vec!["䶯", "䶰"]),
             ("䶰䶱", vec!["䶰", "䶱"]),
+        ] {
+            let mut words = Vec::new();
+            cut_with(input, &mut words, &model);
+            assert_eq!(words, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_custom_hmm_model_ignores_ascii_emit_probs() {
+        use std::io::BufReader;
+
+        use super::HmmModel;
+
+        // Include ASCII letters, digits, and connectors in `emit_probs` with strong B/M/E
+        // probabilities that would merge/shred tokens if `is_hmm_char` matched `ch < 0x80`.
+        let ascii_chars = [
+            '0', '1', '2', '3', '5', 'a', 'b', 'c', 'e', 'k', 'l', 'n', 'o', 'w', '.', '-', '%',
+        ];
+        let emit_zero = ascii_chars
+            .iter()
+            .map(|c| format!("{c}:0.0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let emit_single = ascii_chars
+            .iter()
+            .map(|c| format!("{c}:-1.0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let emit_min = ascii_chars
+            .iter()
+            .map(|c| format!("{c}:-3.14e100"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Force BE pairs (with S as a lower-scoring fallback for odd lengths), so routing
+        // ASCII through Viterbi would shred `1.2.3`, `50%`, and `well-known` and merge
+        // them across adjacent CJK chars.
+        let model_data = format!(
+            "\
+0.0 -3.14e100 -3.14e100 -1.0
+-3.14e100 0.0 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+中:0.0,{emit_zero}
+中:0.0,{emit_zero}
+中:-3.14e100,{emit_min}
+中:-1.0,{emit_single}
+"
+        );
+        let model = HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap();
+        for (input, expected) in [
+            ("1.2.3", vec!["1.2.3"]),
+            ("50%", vec!["50%"]),
+            ("well-known", vec!["well-known"]),
+            ("abc50%well-known1.2.3", vec!["abc50%", "well-known1.2.3"]),
+            ("中1.2.3中", vec!["中", "1.2.3", "中"]),
+            ("中50%well-known中中", vec!["中", "50%", "well-known", "中中"]),
         ] {
             let mut words = Vec::new();
             cut_with(input, &mut words, &model);
