@@ -62,7 +62,9 @@
 //!
 //! ## Enabling Additional Features
 //!
-//! * `default-dict` feature enables embedded dictionary, this feature is enabled by default
+//! * `default-dict` embeds the dictionary from Python jieba and is enabled by default.
+//! * `extra-dict` adds contemporary terms such as 云计算 and 运维 to the embedded dictionary.
+//!   It enables `default-dict` and is off by default.
 //! * `tfidf` feature enables TF-IDF keywords extractor
 //! * `textrank` feature enables TextRank keywords extractor
 //!
@@ -121,6 +123,16 @@ pub fn __bench_load_posseg_data() -> impl Sized {
 
 #[cfg(feature = "default-dict")]
 include_flate::flate!(static DEFAULT_DICT: str from "src/data/dict.txt" with zstd);
+
+#[cfg(feature = "default-dict")]
+fn default_dicts() -> impl Iterator<Item = &'static str> {
+    [
+        DEFAULT_DICT.as_str(),
+        #[cfg(feature = "extra-dict")]
+        include_str!("data/extra_dict.txt"),
+    ]
+    .into_iter()
+}
 
 #[cfg(feature = "default-dict")]
 use dict::StaticRouteScratch;
@@ -781,6 +793,7 @@ mod tests {
         let jieba = Jieba::new();
         assert!(jieba.has_word("中国"));
         assert!(jieba.has_word("开源"));
+        assert_eq!(jieba.has_word("运维"), cfg!(feature = "extra-dict"));
         assert!(!jieba.has_word("不存在的词"));
     }
 
@@ -1002,6 +1015,51 @@ mod tests {
                 ("b", 5, 6, 10, 11),
             ]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "extra-dict")]
+    fn test_extra_dict_compound_boundaries() {
+        let jieba = Jieba::new();
+        for (sentence, expected) in [
+            ("发短视频", vec!["发", "短视频"]),
+            ("缩短视频", vec!["缩短", "视频"]),
+            ("智能体能调用工具", vec!["智能体", "能", "调用", "工具"]),
+            ("智能体温计", vec!["智能", "体温计"]),
+            ("大模型提示词", vec!["大模型", "提示词"]),
+            ("系统提示词库尚未加载", vec!["系统", "提示", "词库", "尚未", "加载"]),
+            ("非遗传承人", vec!["非遗", "传承人"]),
+            ("非遗传因素", vec!["非", "遗传", "因素"]),
+            ("播客网站", vec!["播客", "网站"]),
+            ("直播客服", vec!["直播", "客服"]),
+            ("想吐槽一下", vec!["想", "吐槽", "一下"]),
+            ("成立了电竞社团", vec!["成立", "了", "电竞", "社团"]),
+            ("央企入职培训", vec!["央企", "入职", "培训"]),
+            ("进入职场", vec!["进入", "职场"]),
+            ("移动端应用", vec!["移动端", "应用"]),
+            ("请移动端点", vec!["请", "移动", "端点"]),
+            ("博主打出租车", vec!["博主", "打", "出租车"]),
+            ("碎片化阅读", vec!["碎片化", "阅读"]),
+            ("沉浸式体验", vec!["沉浸式", "体验"]),
+            ("很淡定", vec!["很", "淡定"]),
+            ("常态化管理", vec!["常态化", "管理"]),
+            ("定制化服务", vec!["定制化", "服务"]),
+            ("熊孩子捣乱", vec!["熊孩子", "捣乱"]),
+            ("运维而不是开发", vec!["运维", "而", "不是", "开发"]),
+            ("做运维", vec!["做", "运维"]),
+            ("春运维护交通秩序", vec!["春运", "维护", "交通秩序"]),
+        ] {
+            for hmm in [false, true] {
+                let words: Vec<_> = jieba.cut(sentence, hmm).into_iter().map(|t| t.word).collect();
+                assert_eq!(words, expected, "{sentence}, hmm={hmm}");
+            }
+        }
+
+        // HMM may join 微 and 博, but 博主 must not cross the boundary before 主页.
+        for hmm in [false, true] {
+            let tokens = jieba.cut("微博主页", hmm);
+            assert!(!tokens.iter().any(|t| t.word == "博主"), "微博主页, hmm={hmm}");
+        }
     }
 
     #[test]
@@ -2111,7 +2169,10 @@ mod tests {
         assert!(matches!(ret, Err(crate::Error::InvalidDictEntry(_))));
         assert!(!j.has_word("云计算平台"));
         let words: Vec<&str> = j.cut("云计算平台", false).into_iter().map(|t| t.word).collect();
+        #[cfg(not(feature = "extra-dict"))]
         assert_eq!(words, vec!["云", "计算", "平台"]);
+        #[cfg(feature = "extra-dict")]
+        assert_eq!(words, vec!["云计算", "平台"]);
         assert_eq!(j.dict.stats(), before);
 
         let mut j2 = Jieba::new();
@@ -2488,6 +2549,7 @@ mod tests {
             "单字𠀀",
             // Unknown 1-char prefix of a dictionary word ("A股") must not compete as a fallback.
             "A股东权益",
+            "运维而不是开发",
         ];
         let long_mixed = short_cases.join("；").repeat(4); // > 256 bytes, hits TLS paths
         let long_pure_cjk = "小明硕士毕业于中国科学院计算所，中华人民共和国拖拉机学院。".repeat(6);
@@ -2520,7 +2582,7 @@ mod tests {
         assert_eq!(static_jieba.suggest_freq("中出"), 348);
         assert!(static_jieba.suggest_freq("未登录词测试串") >= 1);
         // Verify inline f64 `log_prob` reconstructs exact integer frequencies for every default dict word.
-        for line in crate::DEFAULT_DICT.lines() {
+        for line in crate::default_dicts().flat_map(str::lines) {
             if let Some(w) = line.split_ascii_whitespace().next() {
                 assert_eq!(
                     static_jieba.get_word_freq(w, 0),

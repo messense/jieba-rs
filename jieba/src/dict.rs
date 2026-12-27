@@ -297,16 +297,17 @@ impl DynamicDict {
 
     #[cfg(feature = "default-dict")]
     fn load_default_dict(&mut self) {
-        let dict: &str = &crate::DEFAULT_DICT;
         let check_duplicates = !self.records.is_empty();
-        let lines = bytecount::count(dict.as_bytes(), b'\n') + 1;
+        let lines: usize = crate::default_dicts()
+            .map(|dict| bytecount::count(dict.as_bytes(), b'\n') + 1)
+            .sum();
         let extra = lines.saturating_sub(self.records.len());
         if extra > 0 {
             self.records.reserve(extra);
             self.log_freqs.reserve(extra);
             self.trie.reserve(extra);
         }
-        for line in dict.lines() {
+        for line in crate::default_dicts().flat_map(str::lines) {
             let mut iter = line.split_ascii_whitespace();
             let Some(word) = iter.next() else { continue };
             let freq = iter
