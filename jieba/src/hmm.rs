@@ -57,7 +57,10 @@ fn is_hmm_han_u16(c: u16) -> bool {
     (HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16).contains(&c)
 }
 
+/// Splits an ASCII slice into connected alphanumeric tokens and single-character
+/// symbol tokens.
 fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
+    debug_assert!(text.is_ascii());
     let bytes = text.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() {
@@ -66,8 +69,8 @@ fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
                 .iter()
                 .position(u8::is_ascii_alphanumeric)
                 .unwrap_or(bytes.len() - pos);
-        if cur > pos {
-            emit(&text[pos..cur]);
+        for p in pos..cur {
+            emit(&text[p..p + 1]);
         }
         if cur == bytes.len() {
             break;
@@ -93,13 +96,16 @@ fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
 pub(crate) trait HmmParams {
     const IS_BUILTIN: bool = false;
 
+    /// Whether `ch` is in the character domain decoded by Viterbi.
+    fn is_hmm_char(&self, ch: u16) -> bool;
+
     /// Forward pass writing 4-bit predecessor masks into `prev_bits[1..chars.len()]`.
     ///
     /// Bit `s` is set iff predecessor `PREV_STATE_0[s]` strictly beat `PREV_STATE_1[s]`.
     ///
     /// # Safety
-    /// `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and for `IS_BUILTIN`
-    /// every char is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
+    /// `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and every char satisfies
+    /// `self.is_hmm_char` (for `IS_BUILTIN`, `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`).
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State;
 }
 
@@ -120,6 +126,11 @@ impl BuiltinHmm {
 
 impl HmmParams for BuiltinHmm {
     const IS_BUILTIN: bool = true;
+
+    #[inline(always)]
+    fn is_hmm_char(&self, ch: u16) -> bool {
+        is_hmm_han_u16(ch)
+    }
 
     #[inline(always)]
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
@@ -234,7 +245,8 @@ fn emit_path<'a>(
 /// backpointers.
 ///
 /// # Safety
-/// `chars.len() >= 2` and every char is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
+/// `chars.len() >= 2` and every char satisfies `params.is_hmm_char`
+/// (for `IS_BUILTIN`, `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`).
 #[inline(always)]
 unsafe fn cut_han_run_u16<'a, P: HmmParams>(
     text: &'a str,
@@ -320,22 +332,23 @@ fn cut_block_with<'a, P: HmmParams>(
 ) {
     let mut i = x;
     while i < y {
-        let matched = is_hmm_han_u16(b.chars[i]);
+        let matched = params.is_hmm_char(b.chars[i]);
         let mut j = i + 1;
-        while j < y && is_hmm_han_u16(b.chars[j]) == matched {
+        while j < y && params.is_hmm_char(b.chars[j]) == matched {
             j += 1;
         }
         let start = byte_at(i);
         let end = byte_at(j);
         if matched && j - i > 1 {
-            // SAFETY: `j - i >= 2` and every char in `b.chars[i..j]` passed `is_hmm_han_u16`.
+            // SAFETY: `j - i >= 2` and every char in `b.chars[i..j]` passed `params.is_hmm_char`.
             unsafe { cut_han_run_u16(b.text, &b.chars[i..j], |k| byte_at(i + k), words, params) };
         } else if matched {
             words(&b.text[start..end], 1);
         } else {
-            // A non-ASCII char here is a CJK ideograph outside the HMM range
-            // (Ext A, compatibility, non-BMP, U+9FD6..=U+9FFF). Emit each on its own,
-            // as `hmm == false` does, instead of joining it to its neighbours.
+            // A non-ASCII char here is a CJK ideograph outside `params`' HMM
+            // domain (e.g. Ext A, compatibility, non-BMP, or U+9FD6..=U+9FFF).
+            // Emit each on its own, as `hmm == false` does, instead of joining
+            // it to its neighbours.
             let mut k = i;
             while k < j {
                 let mut m = k + 1;
@@ -380,6 +393,11 @@ pub struct HmmModel {
 }
 
 impl HmmParams for HmmModel {
+    #[inline(always)]
+    fn is_hmm_char(&self, ch: u16) -> bool {
+        is_hmm_han_u16(ch) || self.emit_probs.contains_key(&ch)
+    }
+
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
         let t = &self.trans_probs;
         let t0: [f64; NUM_STATES] = std::array::from_fn(|s| t[PREV_STATE_0[s]][s]);
