@@ -93,13 +93,16 @@ fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
 pub(crate) trait HmmParams {
     const IS_BUILTIN: bool = false;
 
+    /// Whether `ch` is in the character domain decoded by Viterbi.
+    fn is_hmm_char(&self, ch: u16) -> bool;
+
     /// Forward pass writing 4-bit predecessor masks into `prev_bits[1..chars.len()]`.
     ///
     /// Bit `s` is set iff predecessor `PREV_STATE_0[s]` strictly beat `PREV_STATE_1[s]`.
     ///
     /// # Safety
-    /// `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and for `IS_BUILTIN`
-    /// every char is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
+    /// `!chars.is_empty()`, `prev_bits.len() >= chars.len()`, and every char satisfies
+    /// `self.is_hmm_char` (for `IS_BUILTIN`, `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`).
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State;
 }
 
@@ -120,6 +123,11 @@ impl BuiltinHmm {
 
 impl HmmParams for BuiltinHmm {
     const IS_BUILTIN: bool = true;
+
+    #[inline(always)]
+    fn is_hmm_char(&self, ch: u16) -> bool {
+        is_hmm_han_u16(ch)
+    }
 
     #[inline(always)]
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
@@ -234,7 +242,8 @@ fn emit_path<'a>(
 /// backpointers.
 ///
 /// # Safety
-/// `chars.len() >= 2` and every char is in `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`.
+/// `chars.len() >= 2` and every char satisfies `params.is_hmm_char`
+/// (for `IS_BUILTIN`, `HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16`).
 #[inline(always)]
 unsafe fn cut_han_run_u16<'a, P: HmmParams>(
     text: &'a str,
@@ -320,22 +329,23 @@ fn cut_block_with<'a, P: HmmParams>(
 ) {
     let mut i = x;
     while i < y {
-        let matched = is_hmm_han_u16(b.chars[i]);
+        let matched = params.is_hmm_char(b.chars[i]);
         let mut j = i + 1;
-        while j < y && is_hmm_han_u16(b.chars[j]) == matched {
+        while j < y && params.is_hmm_char(b.chars[j]) == matched {
             j += 1;
         }
         let start = byte_at(i);
         let end = byte_at(j);
         if matched && j - i > 1 {
-            // SAFETY: `j - i >= 2` and every char in `b.chars[i..j]` passed `is_hmm_han_u16`.
+            // SAFETY: `j - i >= 2` and every char in `b.chars[i..j]` passed `params.is_hmm_char`.
             unsafe { cut_han_run_u16(b.text, &b.chars[i..j], |k| byte_at(i + k), words, params) };
         } else if matched {
             words(&b.text[start..end], 1);
         } else {
-            // A non-ASCII char here is a CJK ideograph outside the HMM range
-            // (Ext A, compatibility, non-BMP, U+9FD6..=U+9FFF). Emit each on its own,
-            // as `hmm == false` does, instead of joining it to its neighbours.
+            // A non-ASCII char here is a CJK ideograph outside `params`' HMM
+            // domain (e.g. Ext A, compatibility, non-BMP, or U+9FD6..=U+9FFF).
+            // Emit each on its own, as `hmm == false` does, instead of joining
+            // it to its neighbours.
             let mut k = i;
             while k < j {
                 let mut m = k + 1;
@@ -380,6 +390,11 @@ pub struct HmmModel {
 }
 
 impl HmmParams for HmmModel {
+    #[inline(always)]
+    fn is_hmm_char(&self, ch: u16) -> bool {
+        is_hmm_han_u16(ch) || (ch >= 0x80 && self.emit_probs.contains_key(&ch))
+    }
+
     unsafe fn viterbi_forward_u16(&self, chars: &[u16], prev_bits: &mut [MaybeUninit<u8>]) -> State {
         let t = &self.trans_probs;
         let t0: [f64; NUM_STATES] = std::array::from_fn(|s| t[PREV_STATE_0[s]][s]);
@@ -601,5 +616,117 @@ mod tests {
         const { assert!(legacy::EMIT_MIN_CHAR >= 0x4E00) };
         assert!(!legacy::EMIT_INDEX.is_empty());
         assert!(!legacy::EMIT_PROBS.is_empty());
+    }
+
+    #[test]
+    fn test_hmm_cut_keeps_ascii_symbol_runs_intact() {
+        let cases = [
+            ("+#&", vec!["+#&"]),
+            ("---", vec!["---"]),
+            ("...", vec!["..."]),
+            ("abc+#&def", vec!["abc", "+#&", "def"]),
+            ("a---b", vec!["a", "---", "b"]),
+            ("foo--bar", vec!["foo", "--", "bar"]),
+            ("50%%", vec!["50%", "%"]),
+        ];
+        for (input, expected) in cases {
+            let mut words = Vec::new();
+            cut(input, &mut words);
+            assert_eq!(words, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_custom_hmm_model_runs_on_non_builtin_cjk_chars() {
+        use std::io::BufReader;
+
+        use super::HmmModel;
+
+        // Force BE pairs on 中 (U+4E2D), 䶯 (U+4DAF, Ext A), 鿖 (U+9FD6, > U+9FD5), and 豈 (U+F900, Compat).
+        let model_data = "\
+0.0 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 0.0 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+中:0.0,䶯:0.0,鿖:0.0,豈:0.0
+中:0.0,䶯:0.0,鿖:0.0,豈:0.0
+中:-3.14e100,䶯:-3.14e100,鿖:-3.14e100,豈:-3.14e100
+中:-3.14e100,䶯:-3.14e100,鿖:-3.14e100,豈:-3.14e100
+";
+        let model = HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap();
+        for (input, expected) in [
+            ("中中", vec!["中中"]),
+            ("䶯䶯", vec!["䶯䶯"]),
+            ("鿖鿖", vec!["鿖鿖"]),
+            ("豈豈", vec!["豈豈"]),
+            ("中䶯", vec!["中䶯"]),
+            ("䶯鿖", vec!["䶯鿖"]),
+            ("中䶯鿖中", vec!["中䶯", "鿖中"]),
+            // Characters absent from both the builtin range and the custom model stay separate.
+            ("䶯䶰", vec!["䶯", "䶰"]),
+            ("䶰䶱", vec!["䶰", "䶱"]),
+        ] {
+            let mut words = Vec::new();
+            cut_with(input, &mut words, &model);
+            assert_eq!(words, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_custom_hmm_model_ignores_ascii_emit_probs() {
+        use std::io::BufReader;
+
+        use super::HmmModel;
+
+        // Include ASCII letters, digits, and connectors in `emit_probs` with strong B/M/E
+        // probabilities that would merge/shred tokens if `is_hmm_char` matched `ch < 0x80`.
+        let ascii_chars = [
+            '0', '1', '2', '3', '5', 'a', 'b', 'c', 'e', 'k', 'l', 'n', 'o', 'w', '.', '-', '%',
+        ];
+        let emit_zero = ascii_chars
+            .iter()
+            .map(|c| format!("{c}:0.0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let emit_single = ascii_chars
+            .iter()
+            .map(|c| format!("{c}:-1.0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let emit_min = ascii_chars
+            .iter()
+            .map(|c| format!("{c}:-3.14e100"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Force BE pairs (with S as a lower-scoring fallback for odd lengths), so routing
+        // ASCII through Viterbi would shred `1.2.3`, `50%`, and `well-known` and merge
+        // them across adjacent CJK chars.
+        let model_data = format!(
+            "\
+0.0 -3.14e100 -3.14e100 -1.0
+-3.14e100 0.0 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+中:0.0,{emit_zero}
+中:0.0,{emit_zero}
+中:-3.14e100,{emit_min}
+中:-1.0,{emit_single}
+"
+        );
+        let model = HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap();
+        for (input, expected) in [
+            ("1.2.3", vec!["1.2.3"]),
+            ("50%", vec!["50%"]),
+            ("well-known", vec!["well-known"]),
+            ("abc50%well-known1.2.3", vec!["abc50%", "well-known1.2.3"]),
+            ("中1.2.3中", vec!["中", "1.2.3", "中"]),
+            ("中50%well-known中中", vec!["中", "50%", "well-known", "中中"]),
+        ] {
+            let mut words = Vec::new();
+            cut_with(input, &mut words, &model);
+            assert_eq!(words, expected, "{input}");
+        }
     }
 }

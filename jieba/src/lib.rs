@@ -1002,7 +1002,15 @@ mod tests {
     fn test_cut_hmm_rare_cjk_apart() {
         // Ideographs outside the HMM range: U+3400, U+9FF0, U+F900, U+26866.
         let jieba = Jieba::new();
-        for s in ["我㐀𦡦你", "\u{3400}\u{9FF0}\u{F900}", "a-㐀𦡦.b", "_𦡦"] {
+        for s in [
+            "我㐀𦡦你",
+            "\u{3400}\u{9FF0}\u{F900}",
+            "a-㐀𦡦.b",
+            "_𦡦",
+            "\u{9FD6}\u{9FD7}\u{9FD8}\u{9FD9}",
+            "䶯䶰䶱䶲䶳䶴䶵",
+            "𠀀𠀁𠀂𦡦𦡦",
+        ] {
             let hmm: Vec<&str> = jieba.cut(s, true).iter().map(|t| t.word).collect();
             let no_hmm: Vec<&str> = jieba.cut(s, false).iter().map(|t| t.word).collect();
             assert_eq!(hmm, no_hmm, "{s}");
@@ -1016,6 +1024,16 @@ mod tests {
                 ("𦡦", 3, 4, 5, 9),
                 (".", 4, 5, 9, 10),
                 ("b", 5, 6, 10, 11),
+            ]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut("䶯+#&䶰---䶱", true)),
+            vec![
+                ("䶯", 0, 1, 0, 3),
+                ("+#&", 1, 4, 3, 6),
+                ("䶰", 4, 5, 6, 9),
+                ("---", 5, 8, 9, 12),
+                ("䶱", 8, 9, 12, 15),
             ]
         );
     }
@@ -2555,6 +2573,83 @@ mod tests {
             let custom_words = jieba_custom.cut(sentence, true);
             assert_eq!(custom_words, builtin_words, "mismatch for: {sentence}");
         }
+    }
+
+    #[test]
+    fn test_cut_with_custom_hmm_model_non_builtin_cjk() {
+        use crate::hmm::HmmModel;
+
+        // Assign BE emissions to 中 (U+4E2D), 䶯 (U+4DAF), and 鿖 (U+9FD6).
+        let model_data = "\
+0.0 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 0.0 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 -3.14e100
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+中:0.0,䶯:0.0,鿖:0.0
+中:0.0,䶯:0.0,鿖:0.0
+中:-3.14e100,䶯:-3.14e100,鿖:-3.14e100
+中:-3.14e100,䶯:-3.14e100,鿖:-3.14e100
+";
+        let mut jieba = Jieba::empty();
+        jieba.set_hmm_model(HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap());
+
+        assert_eq!(token_tuples(jieba.cut("鿖鿖", true)), vec![("鿖鿖", 0, 2, 0, 6)]);
+        assert_eq!(token_tuples(jieba.cut("䶯䶯", true)), vec![("䶯䶯", 0, 2, 0, 6)]);
+        assert_eq!(
+            token_tuples(jieba.cut("中䶯鿖中", true)),
+            vec![("中䶯", 0, 2, 0, 6), ("鿖中", 2, 4, 6, 12)]
+        );
+        // Unmodeled non-builtin CJK (Ext A 䶰, non-BMP 𠀀) stay single chars.
+        assert_eq!(
+            token_tuples(jieba.cut("䶯䶰𠀀鿖鿖", true)),
+            vec![
+                ("䶯", 0, 1, 0, 3),
+                ("䶰", 1, 2, 3, 6),
+                ("𠀀", 2, 3, 6, 10),
+                ("鿖鿖", 3, 5, 10, 16),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cut_with_custom_hmm_model_ascii_stays_on_skip_path() {
+        use crate::hmm::HmmModel;
+
+        // Corpus-trained models commonly contain ASCII letters, digits, and connectors in
+        // `emit_probs`. Force BE pairs (with S fallback) so routing ASCII through Viterbi
+        // would shred `1.2.3`, `50%`, and `well-known` and merge them with adjacent CJK.
+        let model_data = "\
+0.0 -3.14e100 -3.14e100 -1.0
+-3.14e100 0.0 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+-3.14e100 -3.14e100 -3.14e100 -3.14e100
+0.0 -3.14e100 -3.14e100 0.0
+中:0.0,1:0.0,2:0.0,3:0.0,5:0.0,0:0.0,w:0.0,e:0.0,l:0.0,k:0.0,n:0.0,o:0.0,.:0.0,-:0.0,%:0.0
+中:0.0,1:0.0,2:0.0,3:0.0,5:0.0,0:0.0,w:0.0,e:0.0,l:0.0,k:0.0,n:0.0,o:0.0,.:0.0,-:0.0,%:0.0
+中:-3.14e100,1:-3.14e100,2:-3.14e100,3:-3.14e100,5:-3.14e100,0:-3.14e100,w:-3.14e100,e:-3.14e100,l:-3.14e100,k:-3.14e100,n:-3.14e100,o:-3.14e100,.:-3.14e100,-:-3.14e100,%:-3.14e100
+中:-1.0,1:-1.0,2:-1.0,3:-1.0,5:-1.0,0:-1.0,w:-1.0,e:-1.0,l:-1.0,k:-1.0,n:-1.0,o:-1.0,.:-1.0,-:-1.0,%:-1.0
+";
+        let mut jieba = Jieba::empty();
+        jieba.set_hmm_model(HmmModel::load(&mut BufReader::new(model_data.as_bytes())).unwrap());
+
+        assert_eq!(token_tuples(jieba.cut("1.2.3", true)), vec![("1.2.3", 0, 5, 0, 5)]);
+        assert_eq!(token_tuples(jieba.cut("50%", true)), vec![("50%", 0, 3, 0, 3)]);
+        assert_eq!(
+            token_tuples(jieba.cut("well-known", true)),
+            vec![("well-known", 0, 10, 0, 10)]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut("中1.2.3中50%well-known中中", true)),
+            vec![
+                ("中", 0, 1, 0, 3),
+                ("1.2.3", 1, 6, 3, 8),
+                ("中", 6, 7, 8, 11),
+                ("50%", 7, 10, 11, 14),
+                ("well-known", 10, 20, 14, 24),
+                ("中中", 20, 22, 24, 30),
+            ]
+        );
     }
 
     #[test]
