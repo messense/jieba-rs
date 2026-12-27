@@ -124,12 +124,15 @@ pub fn __bench_load_posseg_data() -> impl Sized {
 #[cfg(feature = "default-dict")]
 include_flate::flate!(static DEFAULT_DICT: str from "src/data/dict.txt" with zstd);
 
+#[cfg(feature = "extra-dict")]
+static EXTRA_DICT: &str = include_str!("data/extra_dict.txt");
+
 #[cfg(feature = "default-dict")]
 fn default_dicts() -> impl Iterator<Item = &'static str> {
     [
         DEFAULT_DICT.as_str(),
         #[cfg(feature = "extra-dict")]
-        include_str!("data/extra_dict.txt"),
+        EXTRA_DICT,
     ]
     .into_iter()
 }
@@ -1060,6 +1063,32 @@ mod tests {
             let tokens = jieba.cut("微博主页", hmm);
             assert!(!tokens.iter().any(|t| t.word == "博主"), "微博主页, hmm={hmm}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "extra-dict")]
+    fn test_extra_dict_entries_are_disjoint_and_well_formed() {
+        let default_words: rustc_hash::FxHashSet<&str> = crate::DEFAULT_DICT
+            .lines()
+            .filter_map(|line| line.split_ascii_whitespace().next())
+            .collect();
+
+        let mut prev_word = "";
+        for line in crate::EXTRA_DICT.lines() {
+            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+            assert_eq!(parts.len(), 3, "{line}");
+            let [word, freq_str, tag] = [parts[0], parts[1], parts[2]];
+            assert!(freq_str.bytes().all(|b| b.is_ascii_digit()), "{line}");
+            let freq: u32 = freq_str.parse().expect("valid u32 frequency");
+            assert!(freq > 0 && !tag.is_empty(), "{line}");
+            assert!(
+                word.chars().all(|c| u16::try_from(c as u32).is_ok()) && word.chars().count() <= usize::from(u8::MAX),
+                "{line}"
+            );
+            assert!(prev_word < word && !default_words.contains(word), "{line}");
+            prev_word = word;
+        }
+        assert!(!prev_word.is_empty());
     }
 
     #[test]
