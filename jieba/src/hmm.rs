@@ -57,10 +57,7 @@ fn is_hmm_han_u16(c: u16) -> bool {
     (HMM_HAN_MIN_U16..=HMM_HAN_MAX_U16).contains(&c)
 }
 
-/// Splits an ASCII slice into connected alphanumeric tokens and single-character
-/// symbol tokens.
 fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
-    debug_assert!(text.is_ascii());
     let bytes = text.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() {
@@ -69,8 +66,8 @@ fn for_each_skip_part<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
                 .iter()
                 .position(u8::is_ascii_alphanumeric)
                 .unwrap_or(bytes.len() - pos);
-        for p in pos..cur {
-            emit(&text[p..p + 1]);
+        if cur > pos {
+            emit(&text[pos..cur]);
         }
         if cur == bytes.len() {
             break;
@@ -622,13 +619,14 @@ mod tests {
     }
 
     #[test]
-    fn test_hmm_cut_splits_ascii_symbol_runs() {
+    fn test_hmm_cut_keeps_ascii_symbol_runs_intact() {
         let cases = [
-            ("+#&", vec!["+", "#", "&"]),
-            ("---", vec!["-", "-", "-"]),
-            ("abc+#&def", vec!["abc", "+", "#", "&", "def"]),
-            ("a---b", vec!["a", "-", "-", "-", "b"]),
-            ("foo--bar", vec!["foo", "-", "-", "bar"]),
+            ("+#&", vec!["+#&"]),
+            ("---", vec!["---"]),
+            ("...", vec!["..."]),
+            ("abc+#&def", vec!["abc", "+#&", "def"]),
+            ("a---b", vec!["a", "---", "b"]),
+            ("foo--bar", vec!["foo", "--", "bar"]),
             ("50%%", vec!["50%", "%"]),
         ];
         for (input, expected) in cases {
