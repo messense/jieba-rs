@@ -18,7 +18,7 @@ flate!(static DEFAULT_IDF: str from "src/data/idf.txt" with zstd);
 ///
 /// Byte length (`1..=15`) is stored in the top byte of `hi`, so `hi == 0`
 /// unambiguously marks an empty slot in [`StaticIdf`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct IdfKey {
     lo: u64,
     hi: u64,
@@ -138,10 +138,7 @@ impl StaticIdf {
     }
 
     #[inline(always)]
-    fn get(&self, word: &str) -> Option<f64> {
-        let Some(key) = IdfKey::pack(word) else {
-            return self.long.get(word).copied();
-        };
+    fn get_by_key(&self, key: IdfKey) -> Option<f64> {
         let mut i = key.hash() & self.mask;
         loop {
             // SAFETY: `i` is masked by `self.mask = self.slots.len() - 1`, and the table always has empty slots.
@@ -153,6 +150,36 @@ impl StaticIdf {
                 return None;
             }
             i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, word: &str) -> Option<f64> {
+        let Some(key) = IdfKey::pack(word) else {
+            return self.long.get(word).copied();
+        };
+        self.get_by_key(key)
+    }
+
+    fn collect_unoverridden_idfs(&self, overrides: &HashMap<String, f64>, out: &mut Vec<OrderedFloat<f64>>) {
+        let mut overridden_short = rustc_hash::FxHashSet::default();
+        for word in overrides.keys() {
+            if let Some(key) = IdfKey::pack(word)
+                && self.get_by_key(key).is_some()
+            {
+                overridden_short.insert(key);
+            }
+        }
+        out.reserve(self.slots.len() / 4 + self.long.len());
+        for slot in &self.slots {
+            if !slot.key.is_empty() && (overridden_short.is_empty() || !overridden_short.contains(&slot.key)) {
+                out.push(OrderedFloat(slot.idf));
+            }
+        }
+        for (word, &idf) in &self.long {
+            if !overrides.contains_key(*word) {
+                out.push(OrderedFloat(idf));
+            }
         }
     }
 }
@@ -198,19 +225,28 @@ impl TfIdf {
     /// let mut tfidf = TfIdf::new(Some(&mut "生化学 13.900677652\n".as_bytes()), KeywordExtractConfig::default());
     /// assert_eq!(tfidf.extract_keywords(&jieba, "生化学不是光化学的,", 3, vec![])[0].keyword, "不是");
     /// tfidf.load_dict(&mut "光化学 99.123456789\n".as_bytes()).unwrap();
-    /// assert_eq!(tfidf.extract_keywords(&jieba, "生化学不是光化学的,", 1, vec![])[0].weight, 33.041152263);
+    /// let top = tfidf.extract_keywords(&jieba, "生化学不是光化学的,", 1, vec![]);
+    /// assert_eq!(top[0].keyword, "光化学");
+    /// assert_eq!(top[0].weight, 33.041152263);
     /// # }
     /// ```
     pub fn load_dict(&mut self, dict: &mut impl BufRead) -> io::Result<()> {
         let mut buf = String::new();
-        let mut idfs = Vec::new();
+        let mut updated = false;
         while dict.read_line(&mut buf)? > 0 {
             let mut parts = buf.split_whitespace();
             if let (Some(word), Some(idf)) = (parts.next(), parts.next().and_then(|x| x.parse::<f64>().ok())) {
                 self.idf_dict.insert(word.to_string(), idf);
-                idfs.push(OrderedFloat(idf));
+                updated = true;
             }
             buf.clear();
+        }
+        if !updated {
+            return Ok(());
+        }
+        let mut idfs: Vec<OrderedFloat<f64>> = self.idf_dict.values().copied().map(OrderedFloat).collect();
+        if let Some(sd) = &self.default_idf {
+            sd.collect_unoverridden_idfs(&self.idf_dict, &mut idfs);
         }
         if let Some(m) = median_of(idfs) {
             self.median_idf = m;
@@ -467,5 +503,100 @@ mod tests {
         assert_eq!(mut_nr[0].keyword, "张尧");
         assert_eq!(mut_nr[0].tag, "nr");
         assert!(mut_fake.is_empty());
+    }
+
+    #[test]
+    fn test_load_dict_preserves_default_median_idf() {
+        let jieba = Jieba::new();
+        let sentence = "人工智能和Rustacean的北京烤鸭";
+
+        let base = TfIdf::default();
+        let base_median = base.median_idf;
+        let base_kws = base.extract_keywords(&jieba, sentence, 5, vec![]);
+        let base_rustacean = base_kws.iter().find(|k| k.keyword == "Rustacean").unwrap();
+        assert_eq!(base_kws[0].keyword, "北京烤鸭");
+        assert_eq!(base_kws[1].keyword, "Rustacean");
+
+        let mut merged = TfIdf::default();
+        merged.load_dict(&mut "无关词 100.0\n".as_bytes()).unwrap();
+        assert!(
+            (merged.median_idf - base_median).abs() < 1e-3,
+            "median_idf shifted from {base_median} to {}",
+            merged.median_idf
+        );
+
+        let merged_kws = merged.extract_keywords(&jieba, sentence, 5, vec![]);
+        let merged_rustacean = merged_kws.iter().find(|k| k.keyword == "Rustacean").unwrap();
+        assert_eq!(merged_kws[0].keyword, "北京烤鸭");
+        assert_eq!(merged_kws[1].keyword, "Rustacean");
+        assert!((merged_rustacean.weight - base_rustacean.weight).abs() < 1e-3);
+
+        // Loading whitespace-only content must not disturb an existing median.
+        let prev_median = merged.median_idf;
+        merged.load_dict(&mut "\n  \n".as_bytes()).unwrap();
+        assert_eq!(merged.median_idf, prev_median);
+    }
+
+    #[test]
+    fn test_load_dict_sequential_matches_single_load() {
+        let jieba = Jieba::default();
+        let sentence = "生化学不是光化学的,";
+
+        let mut seq = TfIdf::new(
+            Some(&mut "生化学 13.900677652\n".as_bytes()),
+            KeywordExtractConfig::default(),
+        );
+        seq.load_dict(&mut "光化学 99.123456789\n".as_bytes()).unwrap();
+
+        let single = TfIdf::new(
+            Some(&mut "生化学 13.900677652\n光化学 99.123456789\n".as_bytes()),
+            KeywordExtractConfig::default(),
+        );
+
+        assert_eq!(seq.median_idf, single.median_idf);
+        assert_eq!(seq.median_idf, 13.900677652);
+        let seq_kws = seq.extract_keywords(&jieba, sentence, 3, vec![]);
+        let single_kws = single.extract_keywords(&jieba, sentence, 3, vec![]);
+        assert_eq!(seq_kws, single_kws);
+        assert_eq!(seq_kws[0].keyword, "光化学");
+        assert_eq!(seq_kws[0].weight, 33.041152263);
+
+        // Updating an existing key replaces its contribution instead of keeping the old value.
+        let mut t = TfIdf::new(Some(&mut "a 1.0\n".as_bytes()), KeywordExtractConfig::default());
+        t.load_dict(&mut "b 10.0\n".as_bytes()).unwrap();
+        t.load_dict(&mut "c 100.0\n".as_bytes()).unwrap();
+        assert_eq!(t.median_idf, 10.0);
+        t.load_dict(&mut "a 200.0\n".as_bytes()).unwrap();
+        assert_eq!(t.median_idf, 100.0);
+
+        // Duplicate entries in a single batch only count their final value.
+        let dup = TfIdf::new(
+            Some(&mut "foo 1.0\nfoo 100.0\n".as_bytes()),
+            KeywordExtractConfig::default(),
+        );
+        assert_eq!(dup.median_idf, 100.0);
+    }
+
+    #[test]
+    fn test_load_dict_override_default_short_and_long_words() {
+        let sd = Arc::new(StaticIdf::build("short 1.0\n亚历山德罗夫 2.0\nkeep 15.0\n"));
+        assert_eq!(sd.median_idf, 2.0);
+
+        let mut tfidf = TfIdf {
+            default_idf: Some(sd),
+            idf_dict: HashMap::default(),
+            median_idf: 2.0,
+            config: KeywordExtractConfig::default(),
+        };
+
+        // Effective values: {short: 20.0, 亚历山德罗夫: 2.0, keep: 15.0} -> median 15.0.
+        // Batch-only would give 20.0; double-counting `short` would give 2.0.
+        tfidf.load_dict(&mut "short 20.0\n".as_bytes()).unwrap();
+        assert_eq!(tfidf.median_idf, 15.0);
+
+        // Effective values: {short: 20.0, 亚历山德罗夫: 30.0, keep: 15.0} -> median 20.0.
+        // Batch-only would give 30.0; double-counting `亚历山德罗夫` would give 15.0.
+        tfidf.load_dict(&mut "亚历山德罗夫 30.0\n".as_bytes()).unwrap();
+        assert_eq!(tfidf.median_idf, 20.0);
     }
 }
