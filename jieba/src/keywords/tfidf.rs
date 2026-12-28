@@ -234,7 +234,7 @@ impl TfIdf {
         let mut buf = String::new();
         let mut updated = false;
         while dict.read_line(&mut buf)? > 0 {
-            let mut parts = buf.split_whitespace();
+            let mut parts = buf.trim_start_matches('\u{feff}').split_whitespace();
             if let (Some(word), Some(idf)) = (parts.next(), parts.next().and_then(|x| x.parse::<f64>().ok())) {
                 self.idf_dict.insert(word.to_string(), idf);
                 updated = true;
@@ -535,6 +535,13 @@ mod tests {
         let prev_median = merged.median_idf;
         merged.load_dict(&mut "\n  \n".as_bytes()).unwrap();
         assert_eq!(merged.median_idf, prev_median);
+    }
+
+    #[test]
+    fn test_load_dict_skips_byte_order_mark() {
+        let mut tfidf = TfIdf::new(None::<&mut &[u8]>, KeywordExtractConfig::default());
+        tfidf.load_dict(&mut "\u{feff}生化学 13.9\n".as_bytes()).unwrap();
+        assert_eq!(tfidf.idf_dict.get("生化学"), Some(&13.9));
     }
 
     #[test]
