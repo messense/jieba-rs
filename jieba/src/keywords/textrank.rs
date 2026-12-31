@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 
 use ordered_float::OrderedFloat;
@@ -124,13 +125,21 @@ fn collect_ranked(jieba: &Jieba, ranking: &[f64], unique: &[(&str, TagHint)], to
 struct Spilled<'a> {
     word2id: HashMap<&'a str, Option<usize>>,
     unique: Vec<(&'a str, TagHint)>,
-    cands: Vec<Option<usize>>,
+    span: usize,
+    window: VecDeque<Option<usize>>,
+    cooccurrence: HashMap<(usize, usize), usize>,
 }
 
 impl<'a> Spilled<'a> {
     #[cold]
     #[inline(never)]
-    fn from_small(seen: &[SmallEntry<'a, u8>], uniq: &[(&'a str, TagHint)], cands_s: &[u8], slen: usize) -> Box<Self> {
+    fn from_small(
+        seen: &[SmallEntry<'a, u8>],
+        uniq: &[(&'a str, TagHint)],
+        cands_s: &[u8],
+        slen: usize,
+        span: usize,
+    ) -> Box<Self> {
         const MAX_INITIAL_WORDS: usize = 1 << 10;
         let tokens_guess = (slen / 4).max(cands_s.len() + 1);
         let words_guess = (tokens_guess / 2).clamp(seen.len() + 1, MAX_INITIAL_WORDS);
@@ -140,9 +149,35 @@ impl<'a> Spilled<'a> {
         }
         let mut unique = Vec::with_capacity(words_guess);
         unique.extend_from_slice(uniq);
-        let mut cands = Vec::with_capacity(tokens_guess);
-        cands.extend(cands_s.iter().map(|&b| (b < REJECTED_ID).then_some(b as usize)));
-        Box::new(Spilled { word2id, unique, cands })
+        let mut spilled = Box::new(Spilled {
+            word2id,
+            unique,
+            span,
+            window: VecDeque::new(),
+            cooccurrence: HashMap::default(),
+        });
+        for &b in cands_s {
+            spilled.push_candidate((b < REJECTED_ID).then_some(b as usize));
+        }
+        spilled
+    }
+
+    fn push_candidate(&mut self, id: Option<usize>) {
+        // Filtered tokens still occupy a position in the co-occurrence window.
+        self.window.push_back(id);
+        if self.window.len() >= self.span {
+            self.count_front();
+        }
+    }
+
+    fn count_front(&mut self) {
+        // Count outgoing edges in the original source order. The hash table's
+        // insertion order affects the order of floating-point additions in rank().
+        if let Some(Some(u)) = self.window.pop_front() {
+            for &v in self.window.iter().flatten() {
+                *self.cooccurrence.entry((u, v)).or_insert(0) += 1;
+            }
+        }
     }
 
     fn push(&mut self, is_kw: bool, w: &'a str, hint: TagHint, allowed: impl FnOnce() -> bool) {
@@ -154,7 +189,7 @@ impl<'a> Spilled<'a> {
                 })
             })
         });
-        self.cands.push(id.flatten());
+        self.push_candidate(id.flatten());
     }
 }
 
@@ -223,13 +258,16 @@ impl KeywordExtract for TextRank {
                 let su = unsafe { assume_init_slice(&unique[..uniq_len]) };
                 let sc = unsafe { assume_init_slice(&cands[..cands_len]) };
                 spilled
-                    .insert(Spilled::from_small(seen.as_slice(), su, sc, sentence.len()))
+                    .insert(Spilled::from_small(seen.as_slice(), su, sc, sentence.len(), self.span))
                     .push(is_kw, t.word, hint, || allowed(t.word, hint));
             }
         });
 
-        if let Some(sp) = spilled {
-            return self.finish_large(jieba, top_k, &sp.unique, &sp.cands);
+        if let Some(mut sp) = spilled {
+            while !sp.window.is_empty() {
+                sp.count_front();
+            }
+            return self.finish_large(jieba, top_k, &sp.unique, &sp.cooccurrence);
         }
         if uniq_len == 0 {
             return Vec::new();
@@ -357,19 +395,10 @@ impl TextRank {
         jieba: &Jieba,
         top_k: usize,
         unique: &[(&str, TagHint)],
-        cands: &[Option<usize>],
+        cooccurrence: &HashMap<(usize, usize), usize>,
     ) -> Vec<Keyword> {
         if unique.is_empty() {
             return Vec::new();
-        }
-        // Keep the `(usize, usize)` map key and insertion pattern unchanged:
-        // its iteration order fixes the floating-point summation order in `StateDiagram::rank`.
-        let mut cooccurrence: HashMap<(usize, usize), usize> = HashMap::default();
-        for (i, &u) in cands.iter().enumerate() {
-            let Some(u) = u else { continue };
-            for &v in cands.iter().take(i.saturating_add(self.span)).skip(i + 1).flatten() {
-                *cooccurrence.entry((u, v)).or_insert(0) += 1;
-            }
         }
         let edges = || cooccurrence.iter().map(|(&(u, v), &c)| (u, v, c as f64));
         let ranking = StateDiagram::new(unique.len(), edges).rank();
@@ -517,7 +546,14 @@ mod tests {
             };
             candidate_ids.push(id);
         });
-        let large = extractor.finish_large(&jieba, 20, &unique_words, &candidate_ids);
+        let mut counts = HashMap::default();
+        for (i, &id) in candidate_ids.iter().enumerate() {
+            let Some(u) = id else { continue };
+            for &v in candidate_ids.iter().take(i + extractor.span).skip(i + 1).flatten() {
+                *counts.entry((u, v)).or_insert(0) += 1;
+            }
+        }
+        let large = extractor.finish_large(&jieba, 20, &unique_words, &counts);
 
         assert_eq!(small.len(), large.len());
         for (s, l) in small.iter().zip(&large) {
