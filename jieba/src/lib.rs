@@ -2458,6 +2458,22 @@ mod tests {
     }
 
     #[test]
+    fn test_load_dict_skips_byte_order_mark() {
+        let mut jieba = Jieba::empty();
+        jieba
+            .load_dict(&mut BufReader::new("\u{feff}云计算 5 n\n量子 10\n".as_bytes()))
+            .unwrap();
+        assert!(jieba.has_word("云计算"));
+        assert!(jieba.has_word("量子"));
+        assert_eq!(tag_pairs(&jieba, "云计算"), [("云计算", "n")]);
+
+        // A file with nothing but the mark is empty.
+        let mut empty = Jieba::empty();
+        empty.load_dict(&mut BufReader::new("\u{feff}".as_bytes())).unwrap();
+        assert_eq!(empty.dict.stats(), (0, 0));
+    }
+
+    #[test]
     fn test_load_dict_updates_tag_on_duplicate_lines() {
         let mut jieba = Jieba::empty();
         jieba

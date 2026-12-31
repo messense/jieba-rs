@@ -263,6 +263,8 @@ impl DynamicDict {
     /// not be able to leave the dictionary half-loaded.
     #[inline]
     fn parse_line(line: &str, line_no: usize) -> Result<Option<PendingEntry>, Error> {
+        // Editors may start a file with a byte order mark, which is not whitespace.
+        let line = line.trim_start_matches('\u{feff}');
         let mut iter = line.split_whitespace();
         let Some(word) = iter.next() else {
             return Ok(None);
