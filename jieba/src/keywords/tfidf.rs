@@ -217,6 +217,7 @@ impl TfIdf {
     }
 
     /// Merge entries from `dict` into the IDF table.
+    /// A read error leaves both the IDF table and the fallback median unchanged.
     ///
     /// ```
     /// # #[cfg(feature = "default-dict")] {
@@ -232,17 +233,21 @@ impl TfIdf {
     /// ```
     pub fn load_dict(&mut self, dict: &mut impl BufRead) -> io::Result<()> {
         let mut buf = String::new();
-        let mut updated = false;
+        let mut updates = HashMap::default();
         while dict.read_line(&mut buf)? > 0 {
             let mut parts = buf.trim_start_matches('\u{feff}').split_whitespace();
             if let (Some(word), Some(idf)) = (parts.next(), parts.next().and_then(|x| x.parse::<f64>().ok())) {
-                self.idf_dict.insert(word.to_string(), idf);
-                updated = true;
+                updates.insert(word.to_string(), idf);
             }
             buf.clear();
         }
-        if !updated {
+        if updates.is_empty() {
             return Ok(());
+        }
+        if self.idf_dict.is_empty() {
+            self.idf_dict = updates;
+        } else {
+            self.idf_dict.extend(updates);
         }
         let mut idfs: Vec<OrderedFloat<f64>> = self.idf_dict.values().copied().map(OrderedFloat).collect();
         if let Some(sd) = &self.default_idf {
@@ -535,6 +540,24 @@ mod tests {
         let prev_median = merged.median_idf;
         merged.load_dict(&mut "\n  \n".as_bytes()).unwrap();
         assert_eq!(merged.median_idf, prev_median);
+    }
+
+    #[test]
+    fn test_load_dict_read_error_preserves_idfs() {
+        let mut tfidf = TfIdf::new(Some(&mut &b"alpha 1\nbeta 2\n"[..]), KeywordExtractConfig::default());
+        let before = tfidf.idf_dict.clone();
+        let median = tfidf.median_idf;
+        let mut broken = &b"alpha 10\ngamma 20\n\xff"[..];
+
+        assert_eq!(
+            tfidf.load_dict(&mut broken).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(tfidf.idf_dict, before);
+        assert_eq!(tfidf.median_idf, median);
+
+        tfidf.load_dict(&mut &b"beta 3\n"[..]).unwrap();
+        assert_eq!(tfidf.median_idf, 1.0);
     }
 
     #[test]
